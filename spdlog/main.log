@@ -1,0 +1,3 @@
+[2025-12-10 16:49:08][278274][warning ][file_logger] [main.cc:14] This is a warning message.
+[2025-12-10 16:49:08][278274][error   ][file_logger] [main.cc:15] This is an error message.
+[2025-12-10 16:49:08][278274][critical][file_logger] [main.cc:16] This is a critical message.

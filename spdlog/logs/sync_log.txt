@@ -1,0 +1,5 @@
+[2025-12-10 10:57:52.873][276087][debug   ] [file_logger] Hello! spdlog
+[2025-12-10 10:57:52.873][276087][info    ] [file_logger] This is an info message.
+[2025-12-10 10:57:52.873][276087][warning ] [file_logger] This is a warning message.
+[2025-12-10 10:57:52.873][276087][error   ] [file_logger] This is an error message.
+[2025-12-10 10:57:52.873][276087][critical] [file_logger] This is a critical message.
