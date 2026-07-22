@@ -1,0 +1,49 @@
+syntax = "proto3";
+package mini;
+option cc_generic_services = true;          // 必须：让 protoc 生成 Service/Stub，brpc 才能用
+
+// ---------- 数据载体 ----------
+message FileUploadData {
+    string file_name = 1;       // 原始文件名（仅作记录，不当磁盘文件名）
+    int64  file_size = 2;       // 文件大小（字节）
+    bytes  file_content = 3;    // 文件真实二进制内容
+}
+message FileDownloadData {
+    string file_id = 1;
+    bytes  file_content = 2;
+}
+message FileMessageInfo {
+    string file_id = 1;         // 服务端分配的唯一 ID（最关键的返回值）
+    int64  file_size = 2;
+    string file_name = 3;
+}
+
+// ---------- 上传 请求/响应 ----------
+message PutSingleFileReq {
+    string request_id = 1;
+    FileUploadData file_data = 2;
+}
+message PutSingleFileRsp {
+    string request_id = 1;
+    bool   success = 2;
+    string errmsg = 3;
+    FileMessageInfo file_info = 4;
+}
+
+// ---------- 下载 请求/响应 ----------
+message GetSingleFileReq {
+    string request_id = 1;
+    string file_id = 2;
+}
+message GetSingleFileRsp {
+    string request_id = 1;
+    bool   success = 2;
+    string errmsg = 3;
+    FileDownloadData file_data = 4;
+}
+
+// ---------- 服务定义 ----------
+service FileService {
+    rpc PutSingleFile(PutSingleFileReq) returns (PutSingleFileRsp);
+    rpc GetSingleFile(GetSingleFileReq) returns (GetSingleFileRsp);
+}

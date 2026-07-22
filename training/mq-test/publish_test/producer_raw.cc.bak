@@ -1,0 +1,46 @@
+#include <amqpcpp.h>              // AMQP-CPP 核心头文件
+#include <amqpcpp/libev.h>       // libev 扩展模式的头文件（提供 LibEvHandler）
+#include <ev.h>                  // libev 本身的头文件
+#include <iostream>
+
+int main()
+{
+    // ───── ① 启动 libev 事件循环（总电源，但还没通电）─────
+    // EV_DEFAULT 是 libev 提供的宏，拿到默认的事件循环对象
+    auto *loop = EV_DEFAULT;
+
+    // ───── ② 创建 handler：AMQP-CPP 与 libev 的适配器 ─────
+    // 它负责把"需要监控的 fd"注册进 libev 的循环
+    AMQP::LibEvHandler handler(loop);
+
+    // ───── ③ 配置连接参数：连哪个 broker、用什么账号 ─────
+    // 格式：amqp://用户名:密码@地址:端口/虚拟主机
+    AMQP::Address address("amqp://root:123456@localhost:5672/");
+
+    // ───── ④ 建立 Connection（TCP 连接）─────
+    // 这一步只是"安排"连接，真正的握手要等 ev_run 才发生
+    AMQP::TcpConnection connection(&handler, address);
+
+    // ───── ⑤ 在 Connection 上创建 Channel（逻辑通道）─────
+    // 所有 AMQP 操作都通过 channel 发出
+    AMQP::TcpChannel channel(&connection);
+
+    // ───── ⑥ 声明交换机：名为 test-exchange，direct 类型 ─────
+    channel.declareExchange("test-exchange", AMQP::direct);
+
+    // ───── ⑦ 声明队列：名为 test-queue ─────
+    channel.declareQueue("test-queue");
+
+    // ───── ⑧ 绑定：把 test-queue 绑到 test-exchange，routing key = "test-key" ─────
+    channel.bindQueue("test-exchange", "test-queue", "test-key");
+
+    // ───── ⑨ 发布消息 ─────
+    // 发给 test-exchange，routing key = "test-key"，内容是 "Hello RabbitMQ!"
+    channel.publish("test-exchange", "test-key", "Hello RabbitMQ!");
+    std::cout << "消息已安排发送" << std::endl;
+
+    // ───── ⑩ 启动事件循环（通电！数据真正开始收发）─────
+    ev_run(loop, 0);
+
+    return 0;
+}

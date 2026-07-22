@@ -1,0 +1,86 @@
+# ============================================================
+#  1. 敏感信息 —— 绝对不能上传
+# ============================================================
+# 百度语音 AppID / APIKey / SecretKey
+**/secret.txt
+# 阿里云 AccessKey（硬编码在 sms-test 的源码里）
+training/sms-test/
+training/speech-test/
+training/speech_demo/
+
+# ============================================================
+#  2. 课件与老师提供的代码仓库 —— 不上传
+# ============================================================
+material/
+server/
+
+# ============================================================
+#  3. 第三方库（含嵌套 .git 仓库，git 无法正常收录）
+# ============================================================
+training/third/
+training/cpp-httplib/
+training/mq-test/AMQP-CPP/
+
+# ============================================================
+#  4. 编译产物 —— 二进制动辄 90MB+，超 GitHub 单文件上限
+# ============================================================
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.lo
+*.la
+*.exe
+*.out
+*.log
+
+# 无后缀的可执行文件（逐个列出，避免误伤同名目录/源码）
+training/main
+training/client
+training/brpc_practice/brpc_client
+training/brpc_practice/brpc_server
+training/esearch-test/test_es
+training/etcd_demo/demo_client
+training/etcd_demo/demo_server
+training/file_server_demo/file_client
+training/file_server_demo/file_server
+training/gtest-test/main
+training/gflags-test/main
+training/httplib_chat/chat_client
+training/httplib_chat/chat_server
+training/mq-test/publish_test/consumer
+training/mq-test/publish_test/producer
+training/redis-test/main
+training/spdlog-test/main
+training/ws-test/main
+
+# 构建目录与运行时产物
+**/build/
+training/build2-install.log
+training/etcd_demo/stdout
+
+# protobuf / ODB 生成的代码（由 .proto / .hxx 重新生成即可）
+*.pb.cc
+*.pb.h
+*-odb.hxx
+*-odb.cxx
+*-odb.ixx
+
+# ============================================================
+#  5. 数据 / 媒体 / 运行时文件
+# ============================================================
+*.pcm
+*.m4a
+*.wav
+*.zip
+logs/
+training/file_server_demo/data/
+
+# ============================================================
+#  6. 编辑器与系统文件
+# ============================================================
+.vscode/
+.idea/
+.DS_Store
+*.swp

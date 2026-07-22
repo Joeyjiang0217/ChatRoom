@@ -1,0 +1,19 @@
+syntax = "proto3";
+package example;
+
+option cc_generic_services = true;
+
+// 请求:客户端发什么给服务端
+message EchoRequest {
+    string message = 1;
+}
+
+// 响应:服务端回什么给客户端
+message EchoResponse {
+    string message = 1;
+}
+
+// RPC 服务定义:有哪些远程方法可以被调用
+service EchoService {
+    rpc Echo(EchoRequest) returns (EchoResponse);
+}

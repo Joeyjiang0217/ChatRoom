@@ -1,0 +1,51 @@
+#include <amqpcpp.h>
+#include <amqpcpp/libev.h>
+#include <ev.h>
+#include <iostream>
+
+int main()
+{
+    // ───── ①~⑤ 连接部分：和生产者一模一样 ─────
+    auto *loop = EV_DEFAULT;
+    AMQP::LibEvHandler handler(loop);
+    AMQP::Address address("amqp://root:123456@localhost:5672/");
+    AMQP::TcpConnection connection(&handler, address);
+    AMQP::TcpChannel channel(&connection);
+
+    // ───── ⑥⑦⑧ 声明交换机、队列、绑定：和生产者一模一样 ─────
+    // 这就是"做法 B"——消费者也声明一遍。因为幂等，队列已存在则直接复用
+    channel.declareExchange("test-exchange", AMQP::direct);
+    channel.declareQueue("test-queue");
+    channel.bindQueue("test-exchange", "test-queue", "test-key");
+
+    // ───── ⑨ 订阅队列，并设置回调 ─────（这是消费者的核心，生产者没有）
+    channel.consume("test-queue")
+        // onReceived：每收到一条消息就调用这个回调
+        .onReceived([&channel](const AMQP::Message &message,
+                               uint64_t deliveryTag,
+                               bool redelivered)
+        {
+            // message.body() 是消息内容指针，bodySize() 是长度
+            // 注意：body() 不是 C 字符串，没有 '\0' 结尾，必须用长度构造 string
+            std::string content(message.body(), message.bodySize());
+            std::cout << "收到消息：" << content << std::endl;
+
+            // 处理完，ack 确认 → broker 才会把这条消息从队列删除
+            channel.ack(deliveryTag);
+        })
+        // onSuccess：订阅成功时调用（注意是"订阅动作"成功，不是收到消息）
+        .onSuccess([]()
+        {
+            std::cout << "订阅成功，等待消息中..." << std::endl;
+        })
+        // onError：订阅失败时调用
+        .onError([](const char *message)
+        {
+            std::cout << "订阅失败：" << message << std::endl;
+        });
+
+    // ───── ⑩ 启动事件循环：开始等消息，持续运行 ─────
+    ev_run(loop, 0);
+
+    return 0;
+}

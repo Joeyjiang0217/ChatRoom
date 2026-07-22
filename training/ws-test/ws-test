@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Test Websocket</title>
+</head>
+<body>
+    <input type="text" id="message" placeholder="输入消息">
+    <button id="submit">提交</button>
+
+    <script>
+        // 关键: 用 localhost 因为浏览器和 server 都在同一台机器(虚拟机内)
+        let websocket = new WebSocket("ws://localhost:8888");
+
+        websocket.onopen = function() {
+            console.log("连接建立");
+        };
+        websocket.onmessage = function(e) {
+            console.log("收到消息: " + e.data);
+        };
+        websocket.onerror = function() {
+            console.log("连接异常");
+        };
+        websocket.onclose = function() {
+            console.log("连接关闭");
+        };
+
+        let input = document.querySelector('#message');
+        let button = document.querySelector('#submit');
+        button.onclick = function() {
+            console.log("发送消息: " + input.value);
+            websocket.send(input.value);
+        };
+    </script>
+</body>
+</html>
