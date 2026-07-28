@@ -29,11 +29,15 @@
 
 ## 索引
 
+> ⚠️ **编号按完成顺序,不按拓扑顺序。** 13–17 是早先给 User/Friend/Message/Transmite/Gateway 预留的号,
+> 所以后来插进来的 SpeechServer 排到 **18**,不去挤占预留号。
+
 | 编号 | 服务 | 五角度笔记 | 差异笔记 | 实现状态 |
 |---|---|---|---|---|
 | 12 | FileServer | [`../12-fileserver.md`](../12-fileserver.md) | [`12-fileserver-diff.md`](12-fileserver-diff.md) | ✅ `myim/` 已实现,41 项测试全绿 |
 | 13 | UserServer | ⬜ | ⬜ | ⬜ 待做(首次引入 MySQL/ODB 建表 + Redis 会话) |
 | 14 | FriendServer | ⬜ | ⬜ | ⬜ |
-| 15 | MessageServer | ⬜ | ⬜ | ⬜ (跨服务数据一致性 + ES 索引设计) |
-| 16 | TransmiteServer | ⬜ | ⬜ | ⬜ |
+| 15 | MessageServer | 🔸 [`../15-message-mq.md`](../15-message-mq.md)(Message + Transmite + MQ 合篇) | ⬜ | ⬜ (跨服务数据一致性 + ES 索引设计) |
+| 16 | TransmiteServer | 🔸 同上(15 合篇) | ⬜ | ⬜ |
 | 17 | GatewayServer | ⬜ | ⬜ | ⬜ (HTTP + WebSocket 混合、鉴权、协议转换) |
+| **18** | **SpeechServer** | ✅ [`../18-speech.md`](../18-speech.md) | ✅ [`18-speech-diff.md`](18-speech-diff.md) | ✅ `myim/` 已实现,51 项测试全绿(零上游调用) |
