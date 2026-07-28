@@ -1,0 +1,139 @@
+syntax = "proto3";
+package chat_im;
+
+// Generates the abstract service base class (SpeechService) and the client stub
+// (SpeechService_Stub).
+option cc_generic_services = true;
+
+// ============================================================================
+//  Audio description
+//
+//  Why these live in the contract at all, when the upstream ASR vendor could be
+//  swapped out tomorrow: they are DOMAIN concepts, not vendor concepts. Every
+//  speech-recognition API in existence needs to know the encoding, the sample
+//  rate and the language, so carrying them costs nothing in portability. What
+//  would be vendor coupling is exposing something like Baidu's `dev_pid`
+//  integer -- that is confined to the adapter layer and never appears here.
+//
+//  The inverse is worse: hardcoding "pcm, 16000" inside the adapter (as the
+//  reference implementation does) freezes one vendor's constraint into the
+//  code, and the caller has no way to even express "mine is 8kHz". Information
+//  the contract does not carry cannot be recovered by any amount of
+//  abstraction downstream.
+// ============================================================================
+
+// Only uncompressed formats are accepted. Compressed formats (amr/m4a) would
+// make the byte count meaningless for duration checks, and the upstream has to
+// transcode them anyway, which is slower.
+// This set may grow as backends support more; adding an enum value is
+// backward compatible in proto3.
+enum AudioFormat {
+    AUDIO_PCM = 0;   // raw samples, no header  <- default
+    AUDIO_WAV = 1;   // 44-byte header + PCM
+}
+
+// The language is DECLARED BY THE CALLER; the server does not detect it.
+// Raw audio carries no language information, and the upstream API only lets you
+// PICK a model -- it does not identify the language for you. A wrong
+// declaration yields plausible-looking garbage with a success status, which the
+// server cannot detect, so this decision belongs to the side that knows the
+// user (the client), not to the server.
+//
+// Value 0 must be the most common real language rather than an UNKNOWN
+// sentinel: proto3 scalars have no presence, so an old client that omits the
+// field sends 0, and 0 has to mean something sane.
+enum Language {
+    LANG_MANDARIN   = 0;   // <- default
+    LANG_ENGLISH    = 1;
+    LANG_CANTONESE  = 2;
+    LANG_SICHUANESE = 3;
+}
+
+// ============================================================================
+//  Failure taxonomy
+//
+//  Why a plain `bool success + string errmsg` is not enough here, even though
+//  it suffices for the file service: calling the upstream costs money, so the
+//  caller must be able to decide MECHANICALLY whether retrying is worthwhile.
+//  A human-readable message cannot drive that decision.
+//
+//  The split is by ONE question: could the upstream already have produced a
+//  side effect (i.e. already have been billed)?
+// ============================================================================
+enum SpeechErrorCode {
+    SPEECH_OK              = 0;
+
+    // --- caller's fault; retrying the same input is pointless -------------
+    INVALID_AUDIO          = 1;   // empty, wrong format, illegal sample rate
+    AUDIO_TOO_LONG         = 2;   // exceeds the configured duration cap
+    AUDIO_TOO_SHORT        = 3;
+    AUDIO_TOO_LARGE        = 4;   // exceeds the configured byte cap
+    NO_SPEECH_DETECTED     = 5;   // upstream succeeded but returned no text
+
+    // --- upstream trouble; retrying may help -------------------------------
+    UPSTREAM_RATE_LIMITED  = 6;   // our own throttle, or upstream concurrency limit
+    UPSTREAM_TIMEOUT       = 7;   // OUTCOME UNKNOWN: may already have been billed
+    UPSTREAM_ERROR         = 8;   // upstream congestion / internal error
+
+    // --- retrying actively harmful ----------------------------------------
+    QUOTA_EXHAUSTED        = 9;   // daily quota gone; retrying just burns time
+    UPSTREAM_AUTH_FAILED   = 10;  // credentials wrong (already retried once internally)
+
+    INTERNAL_ERROR         = 11;
+}
+
+// ============================================================================
+//  Recognize one utterance
+// ============================================================================
+message SpeechRecognitionReq {
+    string request_id = 1;      // unique id for one request: end-to-end log tracing
+    // Raw audio. `bytes` rather than `string` because protobuf validates
+    // `string` fields as UTF-8 and audio is arbitrary binary.
+    bytes  speech_content = 2;
+
+    // Filled in by the gateway after resolving the session. Unlike the file
+    // service -- where it is only an auditing aid -- this one is forwarded to
+    // the upstream as its per-user identifier, so usage statistics and future
+    // per-user quotas actually work.
+    string user_id = 3;
+    string session_id = 4;      // auditing aid; core logic does not depend on it
+
+    AudioFormat format = 5;     // defaults to AUDIO_PCM
+    // 8000 or 16000. Needed to convert a byte count into a DURATION, which is
+    // what the upstream limit is actually expressed in: the same 1.5MB payload
+    // is 47s at 16kHz but 94s at 8kHz.
+    // proto3 scalars cannot distinguish "unset" from 0, and 0 is not a legal
+    // sample rate anyway, so 0 is treated as "assume 16000" for old clients.
+    int32 sample_rate = 6;
+    Language language = 7;      // defaults to LANG_MANDARIN
+}
+
+message SpeechRecognitionRsp {
+    string request_id = 1;      // echoed back so the caller can match req/rsp
+    bool   success = 2;
+    SpeechErrorCode error_code = 3;
+    string errmsg = 4;
+    string recognition_result = 5;
+
+    // Only meaningful with UPSTREAM_RATE_LIMITED. The token bucket knows
+    // exactly when the next token arrives, which beats making the caller guess
+    // a backoff.
+    int32  retry_after_ms = 6;
+
+    // The upstream's own request identifier (Baidu calls it `sn`). Support
+    // tickets with the vendor require it, while our users only know
+    // request_id -- so both must be reachable from one log line.
+    string upstream_request_id = 7;
+}
+
+// ============================================================================
+//  Service
+//
+//  Deliberately a single RPC, with no batch variant. Batching pays off when the
+//  round trip dominates; here one recognition takes 1-2 seconds, so the RTT is
+//  noise. Worse, a batch would hold the entire upstream concurrency allowance
+//  for its whole duration and multiply the timeout.
+// ============================================================================
+service SpeechService {
+    rpc SpeechRecognition(SpeechRecognitionReq) returns (SpeechRecognitionRsp);
+}
