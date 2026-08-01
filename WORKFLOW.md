@@ -136,7 +136,11 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 - (**brpc**)信道默认 `max_retry=3` 且**退避为 0**(立刻重发),而 `ELIMIT`(brpc 内建 `max_concurrency` 的返回值)**在重试白名单里**。所以**限流必须用业务错误码返回**,否则框架会把请求重试到别的节点 —— 若各节点共享同一份上游配额,限流就变成流量放大器。调用方最保险:`cntl.set_max_retry(0)`。
 - (**libcurl 7.81**)`curl_global_init` **不是线程安全的**(7.84 起才是)。多线程用 curl 前必须在 `main` 里显式调一次,别依赖 `curl_easy_init` 的隐式初始化,否则首批并发请求会踩初始化竞态。
 - etcd-cpp-apiv3 在进程退出时会打 `watcher does't exit normally`,是库内部的无害消息,`Cancel()+Wait()` 也消不掉。
-- 生成的 `.pb.h/.pb.cc` 放构建目录,不进源码树。
+- 生成的 `.pb.h/.pb.cc` 放构建目录,不进源码树。ODB 生成的 `*-odb.{hxx,ixx,cxx}` / `*.sql` 同理。
+- (**Ubuntu 22.04 的 libmysqlclient-dev 8.0.46,2026-07-31 实测**)`<mysql/mysql.h>` 声明了一堆返回 `enum net_async_status` 的函数,却**没有 include 定义它的 `<mysql/plugin_auth_common.h>`** → 任何碰到 mysql.h 的 TU 都报 `use of enum 'net_async_status' without previous declaration`。而 `odb/mysql/query.hxx` 会拉进 mysql.h,所以每个 ODB 生成的 `.cxx` 都编不过。这是**发行版打包 bug**,唯一的外部修法是强制预包含:CMake 里 `target_compile_options(<tgt> PUBLIC -include mysql/plugin_auth_common.h)`。升级 libmysqlclient 后复查。
+- (**AMQP-CPP,2026-07-31 实测**)`Channel::reject(uint64_t tag, int flags)` 第二个参数是 **flags 不是 bool**,实测 `AMQP::multiple=16384 / AMQP::requeue=32768`。写 `reject(tag, true)` 会隐式转成 `1`,**不是任何一个 flag**,等价于 `requeue=false` —— **行为和"重回队列"完全相反,消息会被丢弃/进死信**。编译器不报警。必须写 `reject(tag, AMQP::requeue)`。
+- (**MySQL 8.0**)MySQL 的 `utf8` 是 `utf8mb3` 别名,每字符最多 3 字节,**存不了 emoji**(4 字节)。**连接字符集**设成 `utf8` 时,即使列是 utf8mb4 也会在客户端→服务端这一步失败(errno 1366)。IM 项目必须用 `utf8mb4`。
+- (**Elasticsearch**)`ESSearch` 不显式设 `size` 时 ES **默认只返 10 条**,不报错、不告警 —— 静默截断。任何搜索封装都必须强制传 size。
 
 ---
 
@@ -202,6 +206,15 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
   ⚠️ 编号**按完成顺序**,不按拓扑顺序。`notes/microservices/README.md` 的索引里 13–17 已预留给 User/Friend/Message/Transmite/Gateway,所以 **SpeechServer = 18**;后续插入的服务继续往后排,**不要去挤占预留号**。
 - **标记**:`★` 重点 / `⚠️` 坑或缺陷 / `▎面试话术` 可直接背的答法
 - **只留正确结论**:讲解过程中如果我纠正了你、或你举错了例子,笔记里**只写正确结论**,不要记录犯错过程。
+- ★ **三档分级(2026-07-31 确立)** —— 讲解和笔记里的每一条发现都要标档,否则我会被一堆等价权重的细节淹掉:
+
+  | 档 | 数量 | 含义 |
+  |---|---|---|
+  | **A 档** | **每服务 2~3 条,不能更多** | 面试**主动抛**的素材,背到脱口而出。必须同时具备:有量化 / 有反差 / 有修法 |
+  | **B 档** | 不限 | 被问到能答就行,理解即可,**不背** |
+  | **C 档** | 不限 | 只是读代码时别困惑,**面试永远用不到,可以直接忘** |
+
+  ⚠️ **自测题只能从 A 档出。** 拿 C 档的细节出题 = 讲义测验,不是面试练习(见 Step 4)。
 
 ---
 
@@ -230,13 +243,19 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 
 **已完成复习**:1 gflags / 2 gtest / 3 spdlog / 4 etcd / 5 brpc / 6 ES / 7 cpp-httplib / 8 websocketpp / 9 Redis / 10 ODB / 11 RabbitMQ / 12 **FileServer(第一个完整微服务,五角度模板)** / 18 **SpeechServer(2026-07-28,第一个「依赖外部付费 API」的服务)**;另有 13 短信、14 语音识别已讲解但未出笔记。
 
-**已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿。
+**已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿;`myim/` SpeechServer(2026-07-28)—— 51 项测试全绿。
 
 **待办(按顺序)**:
 
-1. 写 SpeechServer 的两份笔记(`notes/18-speech.md` + `notes/microservices/18-speech-diff.md`)
-2. 实现 `myim/speech`(快速版)—— 前置:`myim/CMakeLists.txt` 多服务化改造(target 名加服务前缀,现在会撞名)+ vendor `aip-cpp-sdk` 进 `myim/third/`
-3. 英文简历项目段 + `myim/README.md` 升级成项目级(现在标题还是单服务的 "File Storage Microservice")
-4. 进入 **user** 服务(深挖模式)—— 第一次引入 MySQL/ODB 建表 + Redis 会话,是「从底层数据设计理解项目」最实的一块
+> ⚠️ **顺序跟课件走,不按架构依赖排。** 之前排的「user 优先」是错的 —— `material/` 里最后一份服务课件就是 `18.MessageStoreServer.pdf`,**根本没有 user 的课件**。老师的顺序是 file → speech → message store。
 
-**回补项**:12 号笔记应补上本次发现、同样适用于 FileServer 的三条 —— 实际跑 9 个 worker、峰值内存要 ×9、批量请求串行处理会独占一个 worker。
+1. **实现 `myim/message`(深挖模式)** —— 复习已于 2026-07-31 完成(五角度全部走完)。第一个「全家桶」服务:同时上 MySQL/ODB、ES、RabbitMQ 消费、跨服务调用
+2. 写 MessageServer 的两份笔记 —— `notes/15-message-mq.md` **扩写**成完整篇(不新开文件)+ `notes/microservices/15-message-diff.md`
+3. 英文简历项目段 + `myim/README.md` 升级成项目级(现在标题还是单服务的 "File Storage Microservice")
+4. 进入 **user** 服务(深挖模式)—— 等课件
+
+**回补项**:
+
+- 12 号笔记应补上、同样适用于 FileServer 的三条 —— 实际跑 9 个 worker、峰值内存要 ×9、批量请求串行处理会独占一个 worker。
+- 15 号笔记 §A.4 的修复示意代码 **`_channel->reject(tag, true)` 是错的**。AMQP-CPP 的签名是 `reject(uint64_t, int flags)`,实测 `AMQP::multiple=16384 / AMQP::requeue=32768`,所以 `true`(=1)不是任何一个 flag,等于 `requeue=false` —— **行为和注释完全相反,它会丢消息而不是重回队列**。正确写法 `_channel->reject(tag, AMQP::requeue)`。
+- ★ **`chat_session_member` 表是借放在 `myim/message` 里的。** 这张表(会话成员)架构上**归属 friend 服务**,message 服务只读它来做授权校验(判断请求者是不是该会话的成员)。因为 friend 服务还没实现,先由 message 服务建表并只读。**等 `myim/friend` 实现后,要把这里换成调用 friend 服务的 RPC,并把建表职责移过去。** 代码里对应位置要留 `TODO(friend-service)` 注释。
