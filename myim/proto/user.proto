@@ -1,0 +1,54 @@
+syntax = "proto3";
+package chat_im;
+import "base.proto";
+
+option cc_generic_services = true;
+
+// PARTIAL contract for the user service.
+//
+// ⚠️ The user service is NOT implemented in this repository. This file declares
+// only the single RPC that the message service consumes, so that the message
+// service can be built and tested against a CONTRACT STUB (see
+// message/test/fake_user_server.cc) instead of waiting on a dependency.
+//
+// A stub rather than the real thing is not a shortcut here, it is the point:
+//   - the message service talks to its upstream purely through this contract
+//     plus etcd discovery, so when the real service lands, nothing on this side
+//     changes -- which is itself a check that the boundary is drawn correctly;
+//   - a stub can be scripted to fail on demand, which is how the degradation
+//     and circuit-breaker paths get tested at all. Making a real service fail
+//     on cue is much harder.
+//
+// The real service will add registration, login, SMS verification, session
+// handling, avatars and user search. None of those are declared here, because
+// the message service does not use them and a contract should not advertise
+// capabilities its consumer never exercises.
+
+// ============================================================================
+//  Batch profile lookup
+// ============================================================================
+// Only a batch form is declared -- deliberately, there is no single-user
+// variant. Every caller in the message service starts from a SET of sender ids
+// collected across a page of messages, so exposing a single-id RPC would only
+// invite the N+1 this batch form exists to prevent.
+message GetMultiUserInfoReq {
+    string   request_id   = 1;
+    repeated string user_id_list = 2;
+}
+message GetMultiUserInfoRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    // Keyed by user_id for O(1) lookup while assembling messages.
+    //
+    // ⚠️ Partial success is legal: ids that do not resolve are simply ABSENT
+    // from this map rather than mapping to an empty UserInfo. Callers must
+    // therefore look entries up with find(), never with operator[] -- the
+    // latter default-constructs a blank profile for a missing key and quietly
+    // ships a message with no sender, with success=true and nothing logged.
+    map<string, UserInfo> users_info = 4;
+}
+
+service UserService {
+    rpc GetMultiUserInfo(GetMultiUserInfoReq) returns (GetMultiUserInfoRsp);
+}

@@ -1,0 +1,152 @@
+syntax = "proto3";
+package chat_im;
+
+// Shared payload types used by more than one service (message, user, gateway).
+//
+// NOTE ON `optional`: protoc here is 3.12.4, where proto3 `optional` is still an
+// experimental feature behind --experimental_allow_proto3_optional. It is not
+// used anywhere in this project. Where "unset" must be expressible, either a
+// message-typed field is used (message fields always have presence, so
+// has_xxx() works) or an explicit boolean/sentinel is added.
+
+// ============================================================================
+//  User
+// ============================================================================
+
+// Design note: `avatar_id` is a file id, NOT the avatar bytes.
+//
+// The reference implementation carries `bytes avatar` inline. That means every
+// response listing N users also ships N avatar images, and a 20-message chat
+// page drags along every sender's avatar on every refresh. Returning an id lets
+// the client fetch the image once and cache it, which is what clients already
+// do. Same reasoning as file messages below: binary never travels through the
+// business path, only ids do.
+message UserInfo {
+    string user_id     = 1;
+    string nickname    = 2;
+    string description = 3;
+    string phone       = 4;
+    string avatar_id   = 5;  // file id of the avatar; fetch from the file service
+}
+
+// ============================================================================
+//  Message content
+// ============================================================================
+
+// Stored in the database as the message_type column, so the reader knows which
+// oneof branch to rebuild. Values are frozen: they are persisted.
+enum MessageType {
+    TEXT   = 0;
+    IMAGE  = 1;
+    FILE   = 2;
+    SPEECH = 3;
+}
+
+message TextMessage {
+    string content = 1;
+}
+
+// Design note (applies to Image/File/Speech): there is deliberately NO bytes
+// field here.
+//
+// The reference implementation puts the raw payload inline, which makes the
+// same bytes cross the wire four times on send (client -> gateway -> transmit
+// -> queue -> storage -> file service) and inflates every history response by
+// the size of all its attachments. Instead the client uploads to the file
+// service first and the message carries only the resulting id. Consequences:
+//   - the message service never calls the file service at all;
+//   - the consumer callback contains no blocking RPC, so it cannot stall the
+//     AMQP event loop;
+//   - redelivering a message cannot mint a second copy of the file, so the
+//     consume path is idempotent by construction;
+//   - a file-service outage degrades images to a placeholder instead of failing
+//     both the send and the history query.
+message ImageMessage {
+    string file_id = 1;
+}
+
+// file_name lives with the MESSAGE, not with the file. The file service stores
+// bytes under a server-generated id and never persists an original name, so the
+// same bytes can be referenced under different names by different messages
+// (forward a file, rename it). The name is a property of this reference, not of
+// the content.
+message FileMessage {
+    string file_id   = 1;
+    string file_name = 2;
+    int64  file_size = 3;
+}
+
+message SpeechMessage {
+    string file_id = 1;
+}
+
+// Design note: there is no separate `message_type` field here.
+//
+// The reference implementation carries both an explicit enum AND a oneof, which
+// are two sources of truth for the same fact and can disagree. protobuf already
+// generates body_case() from the oneof, so the discriminator is derived rather
+// than transmitted. The enum still exists (above) because the DATABASE needs a
+// discriminator column, but it is computed on write, not trusted from input.
+message MessageContent {
+    oneof body {
+        TextMessage   text   = 1;
+        ImageMessage  image  = 2;
+        FileMessage   file   = 3;
+        SpeechMessage speech = 4;
+    }
+}
+
+// A fully assembled message as returned to clients.
+message MessageInfo {
+    string         message_id      = 1;
+    string         chat_session_id = 2;
+    int64          timestamp       = 3;  // seconds since epoch
+    UserInfo       sender          = 4;
+    MessageContent content         = 5;
+}
+
+// ============================================================================
+//  Pagination cursor
+// ============================================================================
+
+// Keyset ("seek") cursor, not an offset.
+//
+// Offset pagination is wrong for chat history: rows are appended at the tail at
+// high frequency while the user scrolls backwards from the tail, so OFFSET
+// drifts as new messages arrive and the reader sees duplicates and gaps. A
+// keyset cursor is also O(1) rather than scanning and discarding every skipped
+// row.
+//
+// Why the cursor needs BOTH fields: timestamps in this system have one-second
+// resolution, and a busy group chat produces several messages per second. With
+// create_time alone, "< cursor" skips every other message in the same second
+// and "<= cursor" returns them twice. message_id breaks the tie, making the
+// ordering key total. The matching composite index is
+// (session_id, create_time, message_id).
+message MsgCursor {
+    int64  create_time = 1;
+    string message_id  = 2;
+}
+
+// ============================================================================
+//  Queue payload
+// ============================================================================
+
+// What the transmit service publishes and the storage service consumes.
+//
+// Why an envelope instead of publishing a bare MessageInfo: MessageInfo has no
+// request_id, so the moment a message enters the queue the correlation id from
+// the synchronous leg is lost and the asynchronous leg can only be traced by
+// message_id -- with nothing recording the link between the two. A user report
+// ("the photo I sent yesterday will not open") then cannot be traced to the
+// log line that failed.
+//
+// This is also the one contract in the system that is versioned ASYNCHRONOUSLY:
+// during a rolling upgrade the queue holds bytes serialized by the previous
+// build, so this message may only ever GAIN fields -- never renumber, never
+// remove, never change a field's wire type -- and consumers must be upgraded
+// before producers.
+message MessageEnvelope {
+    string      request_id = 1;
+    MessageInfo message    = 2;
+}

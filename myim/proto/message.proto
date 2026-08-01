@@ -1,0 +1,162 @@
+syntax = "proto3";
+package chat_im;
+import "base.proto";
+
+option cc_generic_services = true;
+
+// Message storage service: the archive side of chat. It does not deliver
+// anything -- delivery belongs to the transmit service and the gateway. It owns
+// what happens AFTER a message exists: persist it, read it back by time, search
+// it by keyword.
+//
+// The service has two entry points that share nothing:
+//   - this RPC surface (synchronous, read-only), called by the gateway and by
+//     the friend service;
+//   - a RabbitMQ consumer (asynchronous, write-only), which has no caller and
+//     therefore no way to report failure to anyone. See mq.hpp.
+//
+// ============================================================================
+//  Conventions for every request in this file
+// ============================================================================
+//
+// `user_id` is REQUIRED and is filled in by the gateway after it has resolved
+// the login session. It is not decoration: the service uses it to authorize
+// access to the requested chat session.
+//
+// Why the service authorizes at all, when the gateway already authenticated:
+// AUTHENTICATION ("who are you") can be terminated at the edge, AUTHORIZATION
+// ("may you see this") cannot -- only the service that owns the data knows the
+// ownership rules. The gateway has no idea which users belong to which chat
+// session. The reference implementation carries user_id all the way here and
+// then never reads it, which means any logged-in user who learns a
+// chat_session_id can read that entire conversation.
+//
+// The client-facing variants of these requests (which carry a login session id
+// instead of a user id) live at the gateway and are out of scope for this
+// service. Keeping the two apart is what lets every field here be mandatory
+// instead of a pile of optionals whose owner you can only learn by reading the
+// gateway's source.
+//
+// ============================================================================
+//  Conventions for every list response in this file
+// ============================================================================
+//
+// Every response that returns a list carries three things: a server-enforced
+// limit on the request side, a `next_cursor`, and `has_more`. Missing any one
+// of them is a design defect:
+//   - no limit  -> one request can exhaust the server;
+//   - no cursor -> the caller cannot fetch page two;
+//   - no has_more -> the caller cannot distinguish "that was everything" from
+//     "your results were truncated", and has to guess from the row count --
+//     which is wrong exactly when the total is a multiple of the page size.
+//
+// `partial` marks a DEGRADED response: the messages are real, but some
+// enrichment (currently: sender profiles from the user service) could not be
+// fetched, so those senders carry only a user_id. Returning this explicitly is
+// the point -- silently substituting an empty value is worse than failing,
+// because the client cannot tell that anything is missing.
+
+// ============================================================================
+//  Recent messages -- opening a chat window, and scrolling up from there
+// ============================================================================
+message GetRecentMsgReq {
+    string    request_id      = 1;
+    string    user_id         = 2;  // authenticated by the gateway; required
+    string    chat_session_id = 3;
+    int32     count           = 4;  // page size; clamped server side
+    // Unset (has_cursor() == false) means "newest page". Set means "the page
+    // immediately older than this cursor".
+    MsgCursor cursor          = 5;
+}
+message GetRecentMsgRsp {
+    string    request_id  = 1;
+    bool      success     = 2;
+    string    errmsg      = 3;
+    // Oldest-first, so the client can append without reversing.
+    repeated  MessageInfo msg_list = 4;
+    MsgCursor next_cursor = 5;  // meaningful only when has_more is true
+    bool      has_more    = 6;
+    bool      partial     = 7;
+}
+
+// ============================================================================
+//  History by time range -- the date picker
+// ============================================================================
+message GetHistoryMsgReq {
+    string    request_id      = 1;
+    string    user_id         = 2;
+    string    chat_session_id = 3;
+    int64     start_time      = 4;  // inclusive, seconds since epoch
+    int64     over_time       = 5;  // inclusive, seconds since epoch
+    int32     count           = 6;  // page size; clamped server side
+    MsgCursor cursor          = 7;
+}
+message GetHistoryMsgRsp {
+    string    request_id  = 1;
+    bool      success     = 2;
+    string    errmsg      = 3;
+    repeated  MessageInfo msg_list = 4;
+    MsgCursor next_cursor = 5;
+    bool      has_more    = 6;
+    bool      partial     = 7;
+}
+
+// ============================================================================
+//  Keyword search
+// ============================================================================
+// `count` is mandatory rather than "whatever the backend defaults to".
+// Elasticsearch returns 10 hits when a query omits `size`, so a search backend
+// that never sets it silently truncates every result set to 10 -- no error, no
+// log line, and (without has_more) no way for the caller to notice.
+message MsgSearchReq {
+    string request_id      = 1;
+    string user_id         = 2;
+    string chat_session_id = 3;
+    string search_key      = 4;
+    int32  count           = 5;  // page size; clamped server side
+}
+message MsgSearchRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    // Text messages only: non-text messages are not indexed for full-text
+    // search, so a filename or a spoken word will never appear here. Stated
+    // here because the type alone (MessageInfo, which can hold any kind) does
+    // not say so.
+    repeated MessageInfo msg_list = 4;
+    bool     has_more   = 5;
+    bool     partial    = 6;
+}
+
+// ============================================================================
+//  Last message of many sessions -- the conversation list
+// ============================================================================
+// This RPC exists to kill a cross-service N+1.
+//
+// The friend service builds the conversation list by asking this service for
+// the last message of EACH session, one call per session. Fifty sessions become
+// fifty round trips, and each of those internally issues its own batch calls --
+// which then batch exactly one element each, paying the batching overhead while
+// collecting none of the benefit. Batching had been applied at one layer only.
+message GetSessionsLastMsgReq {
+    string   request_id           = 1;
+    string   user_id              = 2;
+    repeated string chat_session_id_list = 3;
+}
+message GetSessionsLastMsgRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    // Keyed by chat_session_id so the caller can look each one up in O(1).
+    // Sessions with no messages yet are simply absent from the map -- an empty
+    // conversation is not an error.
+    map<string, MessageInfo> last_msg = 4;
+    bool   partial    = 5;
+}
+
+service MsgStorageService {
+    rpc GetRecentMsg      (GetRecentMsgReq)       returns (GetRecentMsgRsp);
+    rpc GetHistoryMsg     (GetHistoryMsgReq)      returns (GetHistoryMsgRsp);
+    rpc MsgSearch         (MsgSearchReq)          returns (MsgSearchRsp);
+    rpc GetSessionsLastMsg(GetSessionsLastMsgReq) returns (GetSessionsLastMsgRsp);
+}

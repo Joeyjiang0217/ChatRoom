@@ -20,6 +20,10 @@ message FileUploadData {
     string file_name    = 1;  // original name, e.g. "photo.jpg" (echoed, not persisted)
     int64  file_size    = 2;  // caller-declared size (server trusts actual content instead)
     bytes  file_content = 3;  // raw binary content
+    // Id previously handed out by PrepareUpload. Empty means "generate one",
+    // which keeps single-shot uploads working unchanged. See PrepareUpload for
+    // why a pre-allocated id is what makes a retry idempotent.
+    string file_id      = 4;
 }
 
 // Data returned when downloading.
@@ -43,6 +47,41 @@ message FileMessageInfo {
     string file_id   = 1;  // server-generated UUID; used later to download
     int64  file_size = 2;
     string file_name = 3;  // original name, echoed verbatim
+}
+
+// ============================================================================
+//  Reserve an id before uploading
+// ============================================================================
+// Splits "decide the id" from "transfer the bytes", which is how object stores
+// work (allocate a key / hand out a presigned URL, then let the client upload
+// straight to storage). Two things fall out of it:
+//
+//   1) IDEMPOTENCY IS FREE. The id is fixed before a single byte moves, so a
+//      client whose connection drops mid-upload retries with the SAME id and
+//      the server recognises it. Without this, every retry mints a fresh id and
+//      leaves the previous partial upload behind as an orphan nobody references.
+//
+//   2) THE ID STAYS SERVER-GENERATED. Letting the client choose would mean
+//      whoever guesses an id can overwrite someone else's file, and the server
+//      would lose control of its own namespace (quotas, per-tenant prefixes,
+//      lifecycle rules). "Client uploads the bytes" and "client picks the name"
+//      are separate decisions; only the first one is delegated.
+//
+// file_name is intentionally absent: the server does not persist original
+// names, so accepting one here would advertise a parameter that gets discarded.
+// file_size IS accepted, because it is checked against the configured limit
+// before the client spends bandwidth on a file that will be rejected.
+message PrepareUploadReq {
+    string request_id = 1;
+    string user_id    = 2;
+    string session_id = 3;
+    int64  file_size  = 4;  // declared up front so an oversized upload fails early
+}
+message PrepareUploadRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    string file_id    = 4;  // pass this back in FileUploadData.file_id
 }
 
 // ============================================================================
@@ -124,6 +163,7 @@ message GetMultiFileRsp {
 //  and connection overhead substantially.
 // ============================================================================
 service FileService {
+    rpc PrepareUpload(PrepareUploadReq) returns (PrepareUploadRsp);
     rpc PutSingleFile(PutSingleFileReq) returns (PutSingleFileRsp);
     rpc PutMultiFile (PutMultiFileReq)  returns (PutMultiFileRsp);
     rpc GetSingleFile(GetSingleFileReq) returns (GetSingleFileRsp);

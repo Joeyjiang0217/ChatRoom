@@ -7,6 +7,9 @@
 training/sms-test/
 training/speech-test/
 training/speech_demo/
+# gflags 配置文件里有 MySQL / RabbitMQ 口令。只提交 *.conf.example 模板。
+myim/**/*.conf
+!myim/**/*.conf.example
 
 # ============================================================
 #  2. 课件与老师提供的代码仓库 —— 不上传
