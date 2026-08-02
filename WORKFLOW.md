@@ -130,6 +130,7 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 > ⚠️ 每条坑都注明**验证时的环境版本** —— 坑是有有效期的,环境升级后要复查,别守着一条已经不存在的规矩。
 
 - `pkill -f <模式>` / `pgrep -f <模式>` **会匹配到你自己的 Bash 命令行并杀掉 shell**(exit 144)。用 `pkill -x <进程名>`,或用 `ss -ltnp` 按端口反查 PID。
+- 测试里 `fork` 出来的辅助进程(桩服务之类)**要加 `prctl(PR_SET_PDEATHSIG, SIGKILL)`**。否则测试被 Ctrl-C / timeout / 断言中断时子进程成了孤儿并占着端口,**下一次跑挂在 "failed to listen on port",错误信息完全不指向真正的原因**。
 - Ubuntu 的 spdlog 包定义了 `SPDLOG_FMT_EXTERNAL`,**必须链接 `-lfmt`**,否则一堆 `fmt::v8` 未定义符号。
 - (**protoc 3.12.4**)proto3 `optional` 是实验特性,需要 `--experimental_allow_proto3_optional`。自己写 proto 时**别用 `optional`**(message 字段本身就有 `has_xxx()`;标量想表达「未设置」用哨兵值 + 注释约定)。3.15 起转正,升级后可复查。
 - (**brpc,2026-07-28 实测**)`ServerOptions::num_threads`(即 conf 里的 `rpc_threads`)**只能往上抬,抬不下来** —— 底层 `bthread_setconcurrency` 只增不减,默认实际跑 **9 个 worker**(`8 + BTHREAD_EPOLL_THREAD_NUM`)。要真改得用 `-bthread_concurrency`,**硬下限 4**(`BTHREAD_MIN_CONCURRENCY`)。验证方法:启动后遍历 `/proc/self/task` 数 `brpc_wkr` 开头的线程。
@@ -141,6 +142,10 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 - (**AMQP-CPP,2026-07-31 实测**)`Channel::reject(uint64_t tag, int flags)` 第二个参数是 **flags 不是 bool**,实测 `AMQP::multiple=16384 / AMQP::requeue=32768`。写 `reject(tag, true)` 会隐式转成 `1`,**不是任何一个 flag**,等价于 `requeue=false` —— **行为和"重回队列"完全相反,消息会被丢弃/进死信**。编译器不报警。必须写 `reject(tag, AMQP::requeue)`。
 - (**MySQL 8.0**)MySQL 的 `utf8` 是 `utf8mb3` 别名,每字符最多 3 字节,**存不了 emoji**(4 字节)。**连接字符集**设成 `utf8` 时,即使列是 utf8mb4 也会在客户端→服务端这一步失败(errno 1366)。IM 项目必须用 `utf8mb4`。
 - (**Elasticsearch**)`ESSearch` 不显式设 `size` 时 ES **默认只返 10 条**,不报错、不告警 —— 静默截断。任何搜索封装都必须强制传 size。
+- (**Elasticsearch 7.17,2026-07-31 实测**)想把字段设成「存但不可搜」要写 `index: false`,**不是 `enabled: false`** —— `enabled` 只对 `object` 字段和 `_source` 有效,写在 keyword 上 ES 会**整份 mapping 拒绝**:`unknown parameter [enabled] on mapper [...] of type [keyword]`。同理 `analyzer` 只能给 `text`,给 keyword 也会被拒。
+- ★ (**brpc,2026-08-01 实测**)**`--graceful_quit_on_sigterm` 默认是 `false`** —— brpc 只接管 SIGINT(Ctrl-C),**SIGTERM 走系统默认动作,进程当场终止**。而 `docker stop` / `kubectl delete` / `systemctl stop` 发的全是 SIGTERM,所以**辛苦写的有序关停在真实部署里一次都不会执行**:etcd key 不摘、在途 RPC 被截断、MQ 消费者被硬杀。修法:`main` 里 `google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true", google::SET_FLAG_IF_DEFAULT)`。
+  - 配套坑:`brpc::IsAskedToQuit()` 自己会用 `pthread_once` 装信号处理器,所以**不用 `RunUntilAskedToQuit()` 也能收到信号**;但它读的就是上面那个 flag,得在第一次调用**之前**设好。
+  - 这个 bug 是**被测试逼出来的**:集成测试测「主动摘除应该比租约到期快」,结果测到 2275ms —— 数字卡在 3s TTL 底下,松一点的断言就放过去了。查日志发现桩进程**根本没打摘除日志**,才发现是被 SIGTERM 直接杀了,那个「offline 事件」其实是租约过期。修完 48ms。
 
 ---
 
@@ -243,16 +248,23 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 
 **已完成复习**:1 gflags / 2 gtest / 3 spdlog / 4 etcd / 5 brpc / 6 ES / 7 cpp-httplib / 8 websocketpp / 9 Redis / 10 ODB / 11 RabbitMQ / 12 **FileServer(第一个完整微服务,五角度模板)** / 18 **SpeechServer(2026-07-28,第一个「依赖外部付费 API」的服务)**;另有 13 短信、14 语音识别已讲解但未出笔记。
 
-**已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿;`myim/` SpeechServer(2026-07-28)—— 51 项测试全绿。
+**已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿;`myim/` SpeechServer(2026-07-28)—— 51 项测试全绿;`myim/` **MessageStoreServer(2026-08-01)—— 39(单测)+ 33(直连集成)+ 8(服务发现集成)= 80 项全绿**,另有 ASan 关停验证。
 
 **待办(按顺序)**:
 
 > ⚠️ **顺序跟课件走,不按架构依赖排。** 之前排的「user 优先」是错的 —— `material/` 里最后一份服务课件就是 `18.MessageStoreServer.pdf`,**根本没有 user 的课件**。老师的顺序是 file → speech → message store。
 
-1. **实现 `myim/message`(深挖模式)** —— 复习已于 2026-07-31 完成(五角度全部走完)。第一个「全家桶」服务:同时上 MySQL/ODB、ES、RabbitMQ 消费、跨服务调用
-2. 写 MessageServer 的两份笔记 —— `notes/15-message-mq.md` **扩写**成完整篇(不新开文件)+ `notes/microservices/15-message-diff.md`
+1. ~~实现 `myim/message`~~ —— 2026-08-01 完成(Phase 1–6 全部走完)。第一个「全家桶」服务:MySQL/ODB + ES + RabbitMQ 消费 + 跨服务调用 + 熔断 + 启动门禁 + 有序关停
+2. **写 MessageServer 的两份笔记** —— `notes/15-message-mq.md` **扩写**成完整篇(不新开文件)+ `notes/microservices/15-message-diff.md`
 3. 英文简历项目段 + `myim/README.md` 升级成项目级(现在标题还是单服务的 "File Storage Microservice")
 4. 进入 **user** 服务(深挖模式)—— 等课件
+
+**实现 message 时新做出来、笔记里要写的东西**(都是自己写的、跑过测试的,不是分析出来的):
+
+- `common/breaker.hpp` —— 上游熔断器。注入时钟,8 项状态机单测;**只对传输层失败计数,业务错误不计**。集成测试用桩的 `calls()` 计数器证明:开路后 6 次读请求一次网络调用都没发出。
+- **启动门禁按依赖性质分三档**:MySQL 探测失败 → 拒绝启动;ES 索引验不了 → 照常启动但暂停索引(写进 backlog,每 30s 自愈重试),因为**直接写会让 ES 自动建一个猜出来的 mapping,而 mapping 事后改不了**;user 服务 → 完全不设门禁。
+- **有序关停** + `Registry::unregister()`(主动摘除,实测 23–94ms,对比租约 TTL 3s)。
+- ⚠️ 这一条是**实现时才发现的真 bug**,见下面「已知的坑」新增项:brpc 的 SIGTERM 默认不接管。
 
 **回补项**:
 
