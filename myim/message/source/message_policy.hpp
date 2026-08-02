@@ -69,6 +69,12 @@ inline bool deriveMessageType(const MessageContent &c, MessageType *out) {
 // `why` is filled in on rejection: the dead-letter queue keeps the payload, but
 // nothing in AMQP carries a reason, so if this text is not logged here the
 // reason is lost.
+// Identifier columns are VARCHAR(64). Checking the width here rather than
+// letting MySQL do it turns a driver-level error into a specific reason: the
+// database's complaint is "data too long for column 'user_id'", which says
+// nothing about which message caused it or why the value was that long.
+inline constexpr std::size_t kMaxIdLen = 64;
+
 inline ConsumeResult validateEnvelope(const MessageEnvelope &env, std::string *why) {
     if (env.has_message() == false) {
         *why = "envelope carries no message";
@@ -86,6 +92,14 @@ inline ConsumeResult validateEnvelope(const MessageEnvelope &env, std::string *w
     }
     if (m.has_sender() == false || m.sender().user_id().empty()) {
         *why = "sender user_id is empty";
+        return ConsumeResult::Reject;
+    }
+    // Oversized ids are poison, not transient: the value is in the message and
+    // will be just as long on every redelivery.
+    if (m.message_id().size() > kMaxIdLen ||
+        m.chat_session_id().size() > kMaxIdLen ||
+        m.sender().user_id().size() > kMaxIdLen) {
+        *why = "an identifier exceeds " + std::to_string(kMaxIdLen) + " bytes";
         return ConsumeResult::Reject;
     }
     if (m.timestamp() <= 0) {

@@ -7,6 +7,7 @@
 #include <odb/exceptions.hxx>
 #include <odb/mysql/exceptions.hxx>
 
+#include "breaker.hpp"
 #include "logger.hpp"
 #include "mysql.hpp"
 #include "message_policy.hpp"
@@ -140,6 +141,21 @@ TEST(Validate, RejectsUnrenderableBodies) {
         else                c->mutable_speech()->set_file_id("");
         EXPECT_EQ(validateEnvelope(env, &why), ConsumeResult::Reject) << "kind=" << kind;
     }
+}
+
+TEST(Validate, RejectsOversizedIdentifiers) {
+    // The id columns are VARCHAR(64). Catching it here names the offending
+    // field; letting MySQL catch it yields "data too long for column 'user_id'"
+    // with no indication of which message or why. Poison either way -- the value
+    // is in the message and will be just as long next time.
+    std::string why;
+    MessageEnvelope env = validEnvelope();
+    env.mutable_message()->set_chat_session_id(std::string(kMaxIdLen + 1, 'x'));
+    EXPECT_EQ(validateEnvelope(env, &why), ConsumeResult::Reject);
+
+    MessageEnvelope ok = validEnvelope();
+    ok.mutable_message()->set_chat_session_id(std::string(kMaxIdLen, 'x'));
+    EXPECT_EQ(validateEnvelope(ok, &why), ConsumeResult::Ok) << why;
 }
 
 TEST(Validate, AcceptsAttachmentMessagesCarryingOnlyAnId) {
@@ -355,6 +371,139 @@ TEST(RetryPolicy, StopsAsSoonAsAnAttemptSucceeds) {
     }, "test");
     EXPECT_EQ(r, DbResult::Ok);
     EXPECT_EQ(calls, 2);
+}
+
+// ============================================================================
+//  Circuit breaker
+// ============================================================================
+//
+// Every case below drives the clock by hand. A breaker tested by really waiting
+// out its cooldown is a test that either takes seconds or is flaky, and the
+// interesting states -- half-open, the single probe, a probe that fails -- are
+// the ones hardest to hit by timing.
+
+namespace {
+// A clock the test moves itself.
+struct FakeClock {
+    long long now = 0;
+    Breaker::Clock fn() { return [this]() { return now; }; }
+};
+}  // namespace
+
+TEST(CircuitBreaker, StartsClosedAndStaysClosedWhileCallsSucceed) {
+    FakeClock clock;
+    Breaker b("test", 3, 1000, clock.fn());
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(b.allow());
+        b.onSuccess();
+    }
+    EXPECT_EQ(b.state(), Breaker::State::Closed);
+}
+
+TEST(CircuitBreaker, OpensOnlyAfterTheThresholdIsReached) {
+    FakeClock clock;
+    Breaker b("test", 3, 1000, clock.fn());
+
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+    EXPECT_EQ(b.state(), Breaker::State::Closed) << "two failures is below the threshold";
+    EXPECT_TRUE(b.allow());
+
+    b.onFailure();
+    EXPECT_EQ(b.state(), Breaker::State::Open);
+}
+
+TEST(CircuitBreaker, CountsConsecutiveFailuresNotLifetimeOnes) {
+    FakeClock clock;
+    Breaker b("test", 3, 1000, clock.fn());
+    // A service that fails occasionally over a long life must not eventually
+    // trip on the sum of unrelated failures.
+    for (int i = 0; i < 20; ++i) {
+        b.allow(); b.onFailure();
+        b.allow(); b.onFailure();
+        b.allow(); b.onSuccess();
+    }
+    EXPECT_EQ(b.state(), Breaker::State::Closed);
+}
+
+TEST(CircuitBreaker, AnOpenBreakerRefusesWithoutCallingAnything) {
+    FakeClock clock;
+    Breaker b("test", 2, 1000, clock.fn());
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+    ASSERT_EQ(b.state(), Breaker::State::Open);
+
+    // The whole point: no call goes out, and the answer costs nothing.
+    for (int i = 0; i < 100; ++i) EXPECT_FALSE(b.allow());
+
+    clock.now += 999;
+    EXPECT_FALSE(b.allow()) << "the cooldown has not elapsed yet";
+}
+
+TEST(CircuitBreaker, LetsExactlyOneProbeThroughAfterTheCooldown) {
+    FakeClock clock;
+    Breaker b("test", 2, 1000, clock.fn());
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+
+    clock.now += 1000;
+    EXPECT_TRUE(b.allow()) << "the first caller after the cooldown is the probe";
+    EXPECT_EQ(b.state(), Breaker::State::HalfOpen);
+    // Everyone else keeps failing fast until the probe reports back. Releasing
+    // the whole backlog at once is how a recovering service gets knocked over
+    // by the stampede that was waiting for it.
+    for (int i = 0; i < 10; ++i) EXPECT_FALSE(b.allow());
+}
+
+TEST(CircuitBreaker, ASuccessfulProbeClosesTheBreaker) {
+    FakeClock clock;
+    Breaker b("test", 2, 1000, clock.fn());
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+
+    clock.now += 1000;
+    ASSERT_TRUE(b.allow());
+    b.onSuccess();
+
+    EXPECT_EQ(b.state(), Breaker::State::Closed);
+    for (int i = 0; i < 5; ++i) EXPECT_TRUE(b.allow());
+}
+
+TEST(CircuitBreaker, AFailedProbeReopensWithAFreshCooldown) {
+    FakeClock clock;
+    Breaker b("test", 2, 1000, clock.fn());
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+
+    clock.now += 1000;
+    ASSERT_TRUE(b.allow());
+    b.onFailure();  // still down
+
+    EXPECT_EQ(b.state(), Breaker::State::Open);
+    // The cooldown restarts from the failed probe, not from the original trip:
+    // otherwise every subsequent call would be let through as a probe.
+    EXPECT_FALSE(b.allow());
+    clock.now += 999;
+    EXPECT_FALSE(b.allow());
+    clock.now += 1;
+    EXPECT_TRUE(b.allow());
+}
+
+TEST(CircuitBreaker, OneFailureDoesNotReopenAJustClosedBreaker) {
+    FakeClock clock;
+    Breaker b("test", 3, 1000, clock.fn());
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+    b.allow(); b.onFailure();
+    ASSERT_EQ(b.state(), Breaker::State::Open);
+
+    clock.now += 1000;
+    ASSERT_TRUE(b.allow());
+    b.onSuccess();  // closed, and the failure count reset with it
+
+    b.allow(); b.onFailure();
+    EXPECT_EQ(b.state(), Breaker::State::Closed)
+        << "after closing, the full threshold must be reached again";
 }
 
 int main(int argc, char **argv) {

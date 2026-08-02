@@ -9,10 +9,14 @@ discovery — no caller anywhere contains a hardcoded address.
 | --- | --- | --- | --- |
 | [`file/`](file/) | 10002 | stores and retrieves binary blobs by server-minted id | on-disk |
 | [`speech/`](speech/) | 10001 | converts an utterance to text via a third-party ASR API | **none** |
+| [`message/`](message/) | 10003 | persists chat messages and answers history and search | MySQL + Elasticsearch |
 
-The two make an instructive pair: one owns data and cannot be scaled by simply
-adding processes; the other owns nothing, yet cannot be scaled by adding
-processes either — because its ceiling is a quota that lives upstream.
+The three make an instructive set. `file` owns data and cannot be scaled by
+simply adding processes; `speech` owns nothing, yet cannot be scaled by adding
+processes either — because its ceiling is a quota that lives upstream; and
+`message` is the first with *two* entry points, two stores that must agree, and
+an upstream of its own, which is where ordering and failure classification stop
+being theoretical.
 
 ---
 
@@ -95,14 +99,118 @@ around in the adapter layer. See [`third/README.md`](third/README.md).
 
 ---
 
+## message — persistence, history and search
+
+Four read RPCs plus a RabbitMQ consumer. The asymmetry between those two entry
+points drives most of the design: **a read RPC has a caller waiting, so a
+failure can be returned; the consumer has no caller at all.** Its only channel
+back to the world is the acknowledgement, which is why the write path answers
+with a three-state verdict instead of a bool.
+
+**Ack, requeue and dead-letter are three different answers.** `Ok` acknowledges.
+`Retry` requeues once — and the AMQP `redelivered` flag is the retry budget, so
+the second attempt dead-letters instead of looping. `Reject` dead-letters
+immediately, because the defect is in the message and every redelivery
+reproduces it. Acknowledging unconditionally would make every storage failure a
+silent data loss; requeueing unconditionally would let one malformed message
+block the single-threaded consumer forever.
+
+**Failures are classified before anyone decides what to do about them.** A
+`catch (...) { return false; }` collapses "the database is busy, try in 50ms",
+"this row can never be written" and "the schema is wrong" into one bit, and it
+does so before the code that has to choose between retrying, dead-lettering and
+stopping. So the data layer returns `Ok / Duplicate / Retry / Reject /
+Systemic`. A duplicate key is not a failure at all — it is what makes
+at-least-once redelivery idempotent. Five consecutive `Systemic` verdicts abort
+the process, because a schema mismatch fails identically for every message:
+retrying spins forever and dead-lettering quietly pours a day of production data
+into the DLQ.
+
+**Retry mechanism matched to fault duration.** Millisecond faults (a deadlock, a
+connection the server reaped after `wait_timeout`) are retried in-process with a
+0/50/150ms backoff; anything that outlives that is handed back to the broker.
+The local budget stays far below the AMQP heartbeat interval, because it sleeps
+on the event-loop thread.
+
+**MySQL first, Elasticsearch second — ordering is the only tool available.**
+There is no transaction spanning the two stores, so the rule is: write what
+cannot be rebuilt, then what can. An indexing failure is therefore a repairable
+degradation rather than a lost message, and it is recorded in an
+`index_backlog` table — a countable work item a repair job can drain and
+monitoring can alert on, instead of one log line nobody greps for.
+
+**Keyset pagination on a composite key.** Timestamps have one-second resolution
+and a busy group produces several messages per second, so ordering by time alone
+is not a total order: `<` skips every message sharing the cursor's second and
+`<=` returns them twice. The cursor is `(create_time, message_id)`, matching the
+composite index exactly, so a reader scrolling backwards through a conversation
+that is still growing at the tail sees neither gaps nor duplicates — which
+`OFFSET` cannot promise.
+
+**Responses carry ids, never attachment bytes.** A page of twenty image messages
+is 4.5KB; inlining the images would make it about 40MB, held twice in memory,
+once per concurrent request. Measured in the test suite.
+
+**Authorization is here because it can only be here.** The gateway authenticates
+— it knows *who* the caller is — but it does not know who belongs to which
+conversation, so it cannot decide whether this user may read this session. Every
+read checks membership and fails closed, and the refusal is deliberately vague
+so a caller cannot enumerate which session ids exist.
+
+**Upstream failure degrades, and stops costing.** Sender profiles come from the
+user service; when it is unreachable the messages are returned anyway with
+`partial = true`, because the messages are this service's own data and only the
+display names are missing. Degrading is only half of it, though: each degraded
+read still paid a full connect-and-timeout on an RPC worker. A circuit breaker
+turns that into a nanosecond after the third consecutive **transport** failure.
+Business-level errors deliberately do not count — the round trip worked, so
+there is nothing piling up, and tripping on them would let one malformed request
+disable a healthy dependency for everybody.
+
+**Startup gates differ by dependency kind.** MySQL is probed and the process
+refuses to start without it, because a consumer that cannot store anything just
+spins the queue while looking healthy from outside. Elasticsearch is the
+opposite call: it holds derived data, so an outage must not cost persistence —
+the service starts, indexing is suspended (writing anyway would let ES
+auto-create the index with a guessed mapping that cannot be corrected without
+reindexing), text goes to the backlog, and the next message after a 30s cooldown
+retries the index creation until it succeeds. The user service is no gate at
+all. Registration happens last, because it announces "I can serve now".
+
+**Shutdown is ordered, and SIGTERM had to be turned on to get it.** Withdraw
+from etcd → pause so watchers stop routing here → stop consuming and *join* the
+event-loop thread → then stop and drain the RPC server. The join is the part
+that matters: the consumer callback points at a service object the brpc server
+owns and deletes, so without it a message can be dispatched into freed memory,
+and whether that happens depends on nothing more than the order two members are
+declared in. And brpc's `--graceful_quit_on_sigterm` defaults to **false**, so
+every one of these services would have been terminated outright by
+`docker stop` — the ordered shutdown would only ever have run under a human
+pressing Ctrl-C. Verified under ASan with traffic in flight.
+
+⚠️ The user service is **not implemented in this repository** — `message` reaches
+it only through the proto contract and etcd, and the tests stand up a scriptable
+stub in its place. `chat_session_member` is likewise a table the friend service
+will own; it is read directly here, with a `TODO` marking the RPC that should
+replace it.
+
+---
+
 ## Layout
 
 ```
 proto/                    service contracts
+odb/                      ODB-mapped persistent objects (message, membership, backlog)
 common/utils.hpp          id generation and validation, binary-safe file I/O
 common/logger.hpp         spdlog wrapper with file:line macros
 common/etcd.hpp           Registry (provider side) and Discovery (caller side)
 common/channel.hpp        channel pool with round-robin client-side balancing
+common/mysql.hpp          connection factory, error classification, retry policy
+common/es.hpp             index creation, idempotent upsert, bounded search
+common/mq.hpp             AMQP consumer with ack / requeue / dead-letter
+common/consume_result.hpp the three-state verdict, split out so policy code
+                          needs no AMQP linkage
+common/breaker.hpp        circuit breaker with an injectable clock
 third/aip-cpp-sdk/        vendored third-party SDK (not my code)
 
 file/source/file_service.hpp        the four RPC handlers
@@ -119,38 +227,66 @@ speech/source/fake_asr_client.hpp       scriptable stand-in used by tests
 speech/source/speech_service.hpp        the RPC handler
 speech/source/speech_server.{hpp,cc}    server, builder, entry point
 speech/test/                            unit / direct / discovery / smoke tiers
+
+message/source/message_policy.hpp       pure decisions: validation, paging, cursors
+message/source/message_index.hpp        the Elasticsearch mapping, in one place
+message/source/message_table.hpp        DAO for the three tables (parameterised only)
+message/source/message_service.hpp      4 RPCs + the queue consumer
+message/source/message_server.{hpp,cc}  server, builder, startup gate, shutdown order
+message/test/fake_user_service.hpp      scriptable stand-in for the absent user service
+message/test/                           unit / direct / discovery tiers
 ```
 
-Both services keep their handler layer free of etcd, so the request path can be
+Every service keeps its handler layer free of etcd, so the request path can be
 exercised without service discovery involved. When something breaks, that
-separation immediately narrows down where.
+separation immediately narrows down where. `message` goes one step further and
+factors its *decisions* — is this message poison, how many rows may this request
+ask for, which side of the cursor is this row on — into pure functions with no
+database, no clock and no network, so the questions most worth testing
+exhaustively can be tested without standing up three servers.
 
 ## Build
 
 Requires cmake ≥ 3.16, protoc, brpc, etcd-cpp-apiv3, cpprest, spdlog, gflags,
-gtest, leveldb, libcurl and jsoncpp.
+gtest, leveldb, libcurl and jsoncpp; `message` additionally needs ODB (compiler
++ runtime + MySQL backend), libmysqlclient, elasticlient/cpr and AMQP-CPP with
+libev.
 
 ```bash
 cmake -S . -B build && cmake --build build -j$(nproc)
 ```
 
 Notes: the Ubuntu spdlog package defines `SPDLOG_FMT_EXTERNAL`, so builds must
-link `libfmt`; curl and jsoncpp are resolved through their CMake package configs
-rather than hardcoded library paths. Both are handled in `CMakeLists.txt`.
+link `libfmt`; curl is resolved through its CMake package config rather than a
+hardcoded library path. Two more, both explained where they are worked around in
+`CMakeLists.txt`: Ubuntu 22.04's libmysqlclient-dev 8.0.46 ships a `mysql.h`
+that uses `enum net_async_status` without including the header defining it, so
+every ODB-generated translation unit needs it force-included; and this machine
+has two jsoncpp installations, of which only the older one is ABI-compatible
+with the locally built `libelasticlient.so`, so that target links plain
+`jsoncpp` rather than the `JsonCpp::JsonCpp` import used by `speech`.
 
 ## Run
 
 Requires a reachable etcd (default `http://127.0.0.1:2379`).
 
 ```bash
-./build/file_server   --listen_port=10002 --storage_path=./data/
-./build/speech_server --listen_port=10001 --secret_file=./secret.txt
+./build/file_server    --listen_port=10002 --storage_path=./data/
+./build/speech_server  --listen_port=10001 --secret_file=./secret.txt
+./build/message_server --flagfile=../message/message.conf
 ```
 
 `secret.txt` holds three lines — app id, api key, secret key — and is
 git-ignored. Credentials never appear in source or in a committed config, and
 the server verifies them at startup: wrong keys abort the process instead of
 surfacing on someone's first request.
+
+`message` needs MySQL, Elasticsearch and RabbitMQ as well as etcd, and takes its
+configuration from a git-ignored flagfile (copy
+[`message/message.conf.example`](message/message.conf.example)). A flagfile
+rather than flags, because argv is world-readable through `ps`; and a flagfile
+rather than defaults in the source, because a password committed once is
+committed forever.
 
 Multiple instances register independently and callers balance across them:
 
@@ -172,11 +308,16 @@ Three tiers per service, plus one manual smoke test.
 # tier 1 — local, no network at all
 ./build/file_unit_test
 ./build/speech_unit_test
+./build/message_unit_test
 
 # tier 2 — real RPC, no service discovery (speech uses a fake upstream)
 ./build/file_direct_server &  ./build/file_direct_client
 ./build/speech_direct_server --max_inflight=2 --fake_latency_ms=200 &
 ./build/speech_direct_client
+# message tier 2 is one binary: it drives the service in-process against real
+# MySQL / Elasticsearch / RabbitMQ, so a failure here is unambiguously this
+# service and not how it found its upstream.
+cd build && ./message_direct_test --flagfile=../message/test.conf
 
 # tier 3 — service discovery + full matrix
 ./build/file_client --storage_path=./data/
@@ -184,6 +325,11 @@ Three tiers per service, plus one manual smoke test.
       --access_host=127.0.0.1:10001 --instance_name=/speech_service/instance-1 \
       --max_inflight=2 --fake_latency_ms=150 &
 ./build/speech_client
+# message tier 3 needs the server running; the client is given no address for
+# it, starts and kills the user-service stub itself, and publishes through the
+# real broker.
+cd build && ./message_server --flagfile=../message/message.conf &
+cd build && ./message_client --flagfile=../message/test.conf
 ```
 
 **No automated test ever calls the paid upstream.** The speech suite runs
@@ -202,7 +348,20 @@ Test audio is synthesized in code (silence, tones, WAV containers) rather than
 committed, so boundary durations are expressible and no sample file is needed.
 
 No test shares state with another, so any case can run alone or in any order
-under `--gtest_filter`.
+under `--gtest_filter`. For `message` that means every case mints its own
+session id and cleans up after itself, since the three backing stores are shared
+and persistent.
+
+The shutdown ordering is checked under AddressSanitizer, with RPCs and queue
+deliveries in flight at the moment the signal arrives:
+
+```bash
+cmake -S . -B build-asan -DCMAKE_CXX_FLAGS="-fsanitize=address -g" \
+                         -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address"
+cmake --build build-asan -j$(nproc) --target message_server
+ASAN_OPTIONS=detect_leaks=0 ./build-asan/message_server --flagfile=../message/message.conf
+# then, under load: kill -TERM <pid>
+```
 
 ## Limitations
 
@@ -229,3 +388,28 @@ under `--gtest_filter`.
   that, at the cost of a more intricate control flow.
 - **Timeouts are never retried**, by design: the upstream may already have been
   billed. Callers decide.
+
+**message**
+
+- **The user service does not exist here.** Sender enrichment is exercised
+  against a stub; the contract and the discovery path are real, the
+  implementation behind them is not.
+- **`chat_session_member` is read directly**, though it belongs to the friend
+  service. Two services sharing a table is precisely the coupling microservices
+  are meant to avoid — it is a deliberate loan until that service exists, marked
+  with a `TODO` at the one place it is used.
+- **The index backlog is recorded but not drained.** The repair job that would
+  consume it, and the reindex-from-MySQL path behind it, are not written.
+- **One retry, not a counted budget.** AMQP's `redelivered` says only "this may
+  have been delivered before", so the queue-level retry is effectively one
+  attempt. An exact count needs an application-maintained header or a quorum
+  queue's `x-delivery-count`.
+- **`GetSessionsLastMsg` still issues one small indexed query per session**
+  inside a single transaction. That is a very different cost from one RPC per
+  session, which is what it replaced, but collapsing it fully needs a window
+  function and therefore a native query or an ODB view.
+- **Publishing is not confirmed.** The MQ client returns true once the frames
+  are handed to the local AMQP library, which is not the same as the broker
+  having accepted them; that needs publisher confirms.
+- **The breaker is per process**, like the speech throttle: N instances mean N
+  independent opinions about whether the upstream is healthy.

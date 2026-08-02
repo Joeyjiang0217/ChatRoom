@@ -1,4 +1,5 @@
 build/
+build-asan/
 data/
 data_direct/
 *.log

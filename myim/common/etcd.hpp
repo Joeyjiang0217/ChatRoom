@@ -44,7 +44,38 @@ public:
             LOG_ERROR("service registration failed for {}: {}", key, resp.error_message());
             return false;
         }
+        _key = key;
         LOG_INFO("service registered: {} -> {}", key, val);
+        return true;
+    }
+
+    // Withdraw the registration explicitly, for a planned shutdown.
+    //
+    // The lease already handles the UNplanned case: stop renewing and etcd
+    // removes the key within the TTL. But a TTL is a detection delay, and
+    // during it callers keep discovering an instance that is going away. When
+    // the shutdown is deliberate there is no reason to make anyone wait for a
+    // timeout to learn something we already know -- deleting the key is
+    // instantaneous, and every watcher hears about it in one round trip.
+    //
+    // Idempotent, and safe to call on a Registry that never registered.
+    bool unregister() {
+        if (_key.empty()) return true;
+        const std::string key = _key;
+        _key.clear();
+        try {
+            auto resp = _client->rm(key).get();
+            if (resp.is_ok() == false) {
+                // Worth a log, not worth failing a shutdown over: the lease
+                // expiring is a perfectly good fallback.
+                LOG_WARN("could not withdraw {} from etcd: {}", key, resp.error_message());
+                return false;
+            }
+        } catch (const std::exception &e) {
+            LOG_WARN("could not withdraw {} from etcd: {}", key, e.what());
+            return false;
+        }
+        LOG_INFO("service withdrawn: {}", key);
         return true;
     }
 
@@ -55,6 +86,7 @@ private:
     std::shared_ptr<etcd::Client> _client;
     std::shared_ptr<etcd::KeepAlive> _keepalive;
     int64_t _lease_id;
+    std::string _key;  // what to withdraw on a planned shutdown
 };
 
 // ----------------------------------------------------------- service discovery

@@ -56,3 +56,22 @@
 --base_service=/service
 --instance_name=/message_service/instance-1
 --user_service=/service/user_service
+# The idle CONNECTION timeout, not a per-call deadline: brpc has no server-side
+# call timeout, because only the caller knows how long it is prepared to wait.
+--idle_timeout=-1
+# brpc only ever RAISES the worker count -- anything below its floor of 9 is
+# ignored, so this is a lower bound rather than a setting.
+--rpc_threads=4
+
+# --- resilience --------------------------------------------------------------
+# After this many consecutive TRANSPORT failures, calls to the user service stop
+# being attempted at all and reads degrade immediately instead of paying a
+# timeout each. Business-level errors do not count: the round trip worked, so
+# there is nothing to protect against.
+--user_breaker_threshold=3
+--user_breaker_cooldown_ms=5000
+# Pause between withdrawing from etcd and refusing traffic, so watchers have a
+# moment to stop routing here. Set it above the time discovery needs to
+# propagate; 0 turns a rolling restart into a few seconds of errors per
+# instance.
+--shutdown_grace_ms=1000
