@@ -37,7 +37,7 @@
 | 12 | FileServer | [`../12-fileserver.md`](../12-fileserver.md) | [`12-fileserver-diff.md`](12-fileserver-diff.md) | ✅ `myim/` 已实现,41 项测试全绿 |
 | 13 | UserServer | ⬜ | ⬜ | ⬜ 待做(首次引入 MySQL/ODB 建表 + Redis 会话) |
 | 14 | FriendServer | ⬜ | ⬜ | ⬜ |
-| 15 | MessageServer | 🔸 [`../15-message-mq.md`](../15-message-mq.md)(Message + Transmite + MQ 合篇) | ⬜ | ⬜ (跨服务数据一致性 + ES 索引设计) |
-| 16 | TransmiteServer | 🔸 同上(15 合篇) | ⬜ | ⬜ |
+| 15 | MessageServer | ✅ [`../15-message-mq.md`](../15-message-mq.md)(Message + Transmite + MQ 合篇) | ✅ [`15-message-diff.md`](15-message-diff.md) | ✅ `myim/` 已实现,80 项测试全绿 + ASan 关停验证 |
+| 16 | TransmiteServer | 🔸 同上(15 合篇) | ⬜ | ⬜ (存储侧已实现,转发侧未实现) |
 | 17 | GatewayServer | ⬜ | ⬜ | ⬜ (HTTP + WebSocket 混合、鉴权、协议转换) |
 | **18** | **SpeechServer** | ✅ [`../18-speech.md`](../18-speech.md) | ✅ [`18-speech-diff.md`](18-speech-diff.md) | ✅ `myim/` 已实现,51 项测试全绿(零上游调用) |
