@@ -1,7 +1,8 @@
 # MessageStoreServer:我的实现 vs 原版
 
 > **对比对象**:我的 `myim/`(命名空间 `chat_im`)↔ 老师的 `server/`(命名空间 `bite_im`)
-> **完成日期**:2026-08-01 &nbsp;|&nbsp; **测试**:39 单元 + 33 直连集成 + 8 服务发现集成 = **80 项全绿**,另有 ASan 关停验证
+> **完成日期**:2026-08-01,**2026-08-04 复审补了 3 处**(见 §一.7 与 §一末尾)
+> **测试**:41 单元 + 33 直连集成 + 8 服务发现集成 = **82 项全绿**,另有 ASan 关停验证
 >
 > 这篇只记**差异**。服务本身的设计逻辑(五角度 + 两个深挖专栏)见 [`../15-message-mq.md`](../15-message-mq.md)。
 
@@ -9,7 +10,7 @@
 
 ## 零、一句话总结
 
-功能与架构骨架一致(读 RPC + MQ 消费、三层类、Builder + DI、etcd 注册与发现),但我**修掉了原版 6 处重大缺陷**(含 2 个安全漏洞、1 个静默丢数据、1 个性能三数量级问题)、**另修了 10 处较小缺陷**、**补了 11 项原版完全没有的健壮性设施**,并把测试从「3 个打印函数、没有 `RUN_ALL_TESTS()` 的手工冒烟脚本」重写成「80 项、无共享状态、覆盖失败路径的三层矩阵」。
+功能与架构骨架一致(读 RPC + MQ 消费、三层类、Builder + DI、etcd 注册与发现),但我**修掉了原版 7 处重大缺陷**(含 2 个安全漏洞、**2 个静默丢数据**、1 个性能三数量级问题)、**另修了 10 处较小缺陷**、**补了 13 项原版完全没有的健壮性设施**,并把测试从「3 个打印函数、没有 `RUN_ALL_TESTS()` 的手工冒烟脚本」重写成「82 项、无共享状态、覆盖失败路径的三层矩阵」。
 
 ⚠️ **一个必须说清的范围差异**:原版的写路径里,附件**本体**是流经 MQ 的,存储服务收到后再调文件服务上传。我把这条改成了**客户端直传文件服务、消息里只带 `file_id`**(见 §一.4)。这不只是"优化",它**改变了服务边界** —— 我的消息服务在写路径上**完全不依赖文件服务**。
 
@@ -311,20 +312,76 @@ google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true",
 
 ---
 
+### 7. 队列和消息**都不持久化** —— broker 重启,消息和队列一起消失
+
+★ **这一条是 2026-08-04 设计转发服务时才发现的,而且它同时存在于原版和我自己已经跑绿了 80 项测试的实现里。** 见本节末尾「自己查出来的三条」。
+
+原版(以及我照抄的封装)是这么声明队列的:
+
+```cpp
+_channel->declareQueue(queue, args)          // ← 只传了 args
+_channel->publish(exchange, routing_key, msg)  // ← 裸字符串
+```
+
+AMQP-CPP 的重载(`/usr/include/amqpcpp/channel.h:302`)是:
+
+```cpp
+declareQueue(name, const Table &arguments) { return ...declareQueue(name, 0, arguments); }
+                                                                        ↑ flags = 0
+```
+
+**`flags = 0` 就是 transient。** `AMQP::durable` 这个常量在 `flags.h:23` 摆着,两份代码里**一次都没出现过**;交换机同理。`publish` 不带 `Envelope`,消息也就没有 `delivery_mode=2`。
+
+**后果:RabbitMQ 一重启,队列本身消失,里面所有未消费的消息随它一起消失。** 而客户端早已收到「发送成功」。
+
+⚠️ **两个洞必须一起补,只补一个等于没补**:durable 队列装 transient 消息 → 重启后队列还在、消息没了;persistent 消息放在 transient 队列 → 队列都没了。
+
+**我的修法**:四个实体(交换机、队列、死信交换机、死信队列)全部 `AMQP::durable`,`publish` 改走 `AMQP::Envelope` + `setPersistent()`。
+
+★ **顺带撞出一个只有真去做才知道的坑:得换名字。** 持久化和死信参数一样,是**声明时固化、事后改不了**的属性 —— 重新声明一个已存在实体但属性不同会 `PRECONDITION_FAILED`,而 `declareComponents` 的错误处理是 `abort()`。**所以沿用旧名字不是「升级失败」,是新版本二进制在启动时崩溃循环。** 我把四个实体的默认名加了 `_v2` 后缀,配置文件里写清了原因。
+
+**验证**(不是靠测试通过推断,是直接查 broker):
+
+| 查什么 | 结果 |
+|---|---|
+| `rabbitmqctl list_queues name durable` | 改动前几次运行留下的 `t_q_1785622692…1785627557` 全是 **false**;改动后那次的 `t_q_1785903163` 是 **true** |
+| 服务的正式队列 | `chat_im_msg_queue_v2` / `chat_im_msg_dlq_v2` 都是 **true** |
+| 一条真实流经死信路径的消息 | 管理 API 查出 `"delivery_mode": 2`,`x-death` 头显示来自 `chat_im_msg_exchange_v2` |
+
+⚠️ **仍然没修的那一半**:`publish` 返回 `true` 只表示「交给了本地 AMQP 库的发送缓冲」。**persistent 覆盖的是「broker 收下之后重启」,不覆盖「broker 收下之前崩溃」** —— 那一段要 publisher confirms,我没做(见五角度笔记 16 号第八节)。
+
+---
+
 ### 其他已修的缺陷(较小,但都是真的)
 
 | # | 原版 | 后果 | 我的做法 |
 |---|---|---|---|
-| 7 | `int64_t file_size;` **未初始化**(`message_server.hpp:266`),第 328 行对**所有类型**无条件 `msg.file_size(file_size)` | 文本/图片/语音消息的 `file_size` 列写进**不确定值**(还从 int64 窄化到 `unsigned int`) | 列本身可空;只有 FILE 类型才赋值 |
-| 8 | `user_lists[msg.user_id()]` / `file_data_lists[msg.file_id()]` 用 `operator[]` | 上游批量只返回部分 id(**批量语义里完全合法**)时,**默认构造一个空 UserInfo** → 消息带着一个没名字没 id 的发送者返回,`success=true`,日志里一个字都没有 | 一律 `find()`;缺了就只填 id 并置 `partial=true` |
-| 9 | `ESSearch` **从不设 `size`** | ES 默认只返 **10 条**,不报错不告警 —— **静默截断**,用户搜一个常见词永远不知道还有 400 条 | `size` 做成**构造函数必填参数**,没有默认值;并用 `size+1` 探测 `has_more` |
-| 10 | `ESIndex::create()` 调的是 `_client->index(name, type, id, body)` | 那是 **PUT 一个文档**,不是建索引。**mapping 从头到尾没生效过**,索引是被第一条数据动态建出来的,`ik_max_word` 分词器从未起作用,索引里还躺着一个 `_id=default_index_id` 的垃圾文档 | 改用 `performRequest(PUT, name, body)`;`resource_already_exists_exception` 视为成功(重启要可重复) |
-| 11 | 承上:mapping 里 keyword 字段也带了 `analyzer`,不可搜字段用 `enabled: false` | **即使把 create 修对了,这份 mapping 也会被 ES 整份拒绝**(`unknown parameter [enabled] on mapper [...] of type [keyword]`)—— 我自己就先踩了一次 | `analyzer` 只给 `text`;不可搜用 **`index: false`** |
-| 12 | `range()` **没有 ORDER BY、没有 LIMIT** | 顺序由 InnoDB 决定(讲义里明确要求按时间序);时间范围一宽就把整个会话返回来 | 统一走 `fetchPage`:复合索引序 + `LIMIT count+1` |
-| 13 | 上游失败 → 整个请求失败(`_GetUser` 失败就 `err_response`) | 用户服务挂了,**聊天记录一条都读不出来**——而消息是本服务自己的数据,完好无损 | 降级:照常返回消息,置 `partial=true`,只是没有昵称 |
-| 14 | `DEFINE_string(mysql_cset, "utf8", ...)` | MySQL 的 `utf8` 是 `utf8mb3` 别名,**存不了 emoji**;即使列是 utf8mb4,连接字符集这一步也会失败(errno 1366)。IM 里这不是边角情况 | `utf8mb4`,并有测试守着 |
-| 15 | `DEFINE_string(mysql_pswd, "123456", ...)` **写在源码里** | 密码进了版本历史,**删掉也删不掉历史**;改用命令行传也不行——`ps` 能读到任何进程的 argv | 走 gitignored 的 flagfile,仓库里只提交 `.example` 模板 |
-| 16 | 没有 `setQos`(prefetch) | broker 会把整个积压一次性推给消费者,全堆在客户端内存里 —— **停机后恢复直接 OOM** | `setPrefetch(16)` |
+| 8 | `int64_t file_size;` **未初始化**(`message_server.hpp:266`),第 328 行对**所有类型**无条件 `msg.file_size(file_size)` | 文本/图片/语音消息的 `file_size` 列写进**不确定值**(还从 int64 窄化到 `unsigned int`) | 列本身可空;只有 FILE 类型才赋值 |
+| 9 | `user_lists[msg.user_id()]` / `file_data_lists[msg.file_id()]` 用 `operator[]` | 上游批量只返回部分 id(**批量语义里完全合法**)时,**默认构造一个空 UserInfo** → 消息带着一个没名字没 id 的发送者返回,`success=true`,日志里一个字都没有 | 一律 `find()`;缺了就只填 id 并置 `partial=true` |
+| 10 | `ESSearch` **从不设 `size`** | ES 默认只返 **10 条**,不报错不告警 —— **静默截断**,用户搜一个常见词永远不知道还有 400 条 | `size` 做成**构造函数必填参数**,没有默认值;并用 `size+1` 探测 `has_more` |
+| 11 | `ESIndex::create()` 调的是 `_client->index(name, type, id, body)` | 那是 **PUT 一个文档**,不是建索引。**mapping 从头到尾没生效过**,索引是被第一条数据动态建出来的,`ik_max_word` 分词器从未起作用,索引里还躺着一个 `_id=default_index_id` 的垃圾文档 | 改用 `performRequest(PUT, name, body)`;`resource_already_exists_exception` 视为成功(重启要可重复) |
+| 12 | 承上:mapping 里 keyword 字段也带了 `analyzer`,不可搜字段用 `enabled: false` | **即使把 create 修对了,这份 mapping 也会被 ES 整份拒绝**(`unknown parameter [enabled] on mapper [...] of type [keyword]`)—— 我自己就先踩了一次 | `analyzer` 只给 `text`;不可搜用 **`index: false`** |
+| 13 | `range()` **没有 ORDER BY、没有 LIMIT** | 顺序由 InnoDB 决定(讲义里明确要求按时间序);时间范围一宽就把整个会话返回来 | 统一走 `fetchPage`:复合索引序 + `LIMIT count+1` |
+| 14 | 上游失败 → 整个请求失败(`_GetUser` 失败就 `err_response`) | 用户服务挂了,**聊天记录一条都读不出来**——而消息是本服务自己的数据,完好无损 | 降级:照常返回消息,置 `partial=true`,只是没有昵称 |
+| 15 | `DEFINE_string(mysql_cset, "utf8", ...)` | MySQL 的 `utf8` 是 `utf8mb3` 别名,**存不了 emoji**;即使列是 utf8mb4,连接字符集这一步也会失败(errno 1366)。IM 里这不是边角情况 | `utf8mb4`,并有测试守着 |
+| 16 | `DEFINE_string(mysql_pswd, "123456", ...)` **写在源码里** | 密码进了版本历史,**删掉也删不掉历史**;改用命令行传也不行——`ps` 能读到任何进程的 argv | 走 gitignored 的 flagfile,仓库里只提交 `.example` 模板 |
+| 17 | 没有 `setQos`(prefetch) | broker 会把整个积压一次性推给消费者,全堆在客户端内存里 —— **停机后恢复直接 OOM** | `setPrefetch(16)` |
+
+---
+
+### ★ 2026-08-04:三条是在**我自己**已经跑绿的代码里查出来的
+
+这三条值得单独标出来,因为它们不是「读原版发现的」,而是**设计转发服务时回头审自己的实现发现的** —— 当时这个服务已经 80 项测试全绿、已经提交:
+
+| 洞 | 为什么测试没抓到 |
+|---|---|
+| 队列/消息都不持久化(§一.7) | 测试从不重启 broker。**测试覆盖的是逻辑,不是运维事件** |
+| `file_id` 没有长度校验 | `validateEnvelope` 给 `message_id`/`chat_session_id`/`user_id` 都查了 `kMaxIdLen`,**`file_id` 漏了一个**。超长 → MySQL 1406 → 归类为 `Reject` → 进死信 → 客户端早已收到「发送成功」 |
+| 文本正文没有长度上限 | `_content` 是 `TEXT`(65,535 字节),**同一个静默丢失路径** |
+
+★ **共同点:三条都是「客户端收到成功、消息进死信或随 broker 消失」。** 我原先的注意力全在「消费失败要不要重投」上,却没检查**哪些输入压根到不了那一步**。
+
+▎面试话术:「我修完存储服务、80 项测试全绿之后,在设计下一个服务时回头审了一遍,又找出三个洞,**全是同一个失败模式**:客户端收到『发送成功』,消息却进了死信或者随 broker 消失。其中两个是长度校验漏了一个字段 —— 我给三个 id 都加了长度检查,`file_id` 忘了,`content` 也没有。第三个是队列压根没声明成 durable。**测试没抓到是有原因的:测试覆盖的是逻辑,不覆盖『broker 重启』这类运维事件,也不会去试超长输入。** 这件事让我记住了一条:**做完一个服务不等于审完它,而最好的复审时机是设计它的上游/下游的时候** —— 那时你正好在从外面看它。」
 
 ---
 
@@ -339,7 +396,9 @@ google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true",
 | **上游熔断** | 无 | `common/breaker.hpp`,Closed/Open/HalfOpen,**半开只放一个探针** | 降级只解决"不失败",**每次降级仍要付一个完整的 connect+timeout**,占着 RPC 工作线程。熔断把它变成纳秒 |
 | **熔断只算传输失败** | — | 业务错误(`success=false`)算**成功** | 往返是通的,没有堆积要防;对业务错误熔断 = 让一个调用方的坏请求把健康依赖对所有人禁用 |
 | **启动门禁** | 无(ES 建索引返回值直接丢弃) | MySQL 探测失败→拒绝启动;ES 验不了→启动但**暂停索引**+30s 自愈重试;用户服务→不设门禁 | **依赖性质不同,反应就该不同**。尤其 ES:不能硬写,写一个不存在的索引 ES 会**自动建一个猜出来的 mapping**,而 mapping 事后改不了 |
-| **游标分页** | `cur_time` 字段**声明了从没读过** | `(create_time, message_id)` 复合游标 + `has_more` | 秒级精度下按时间排**不是全序**:`<` 整秒跳过,`<=` 整秒重复 |
+| **游标分页** | `cur_time` 字段**声明了从没读过** | `(create_time, message_id)` 复合游标 + `has_more` | `create_time` 不唯一,按它排**不是全序**:`<` 跳过同一时刻的全部,`<=` 全部重来一遍。⚠️ 换成毫秒后**这个 tiebreaker 依然必需** —— 精度只让碰撞变稀有,而「稀有」是正确性 bug 最坏的属性:能过掉每一次测试,只在最活跃的群里出现 |
+| **时间戳用毫秒**(2026-08-04) | 秒级 | 毫秒;单位由 `common/utils.hpp` 的 `nowMs()` 一处决定 | 秒级会把**唯一一个用户真能察觉的场景**(同一个人间隔几百毫秒连发两条)整个抹平 → 排序键打平 → 顺序由随机的 `message_id` 决定 → 两句话一半概率颠倒。★ 但**不能说这样就"修好了顺序"**:能否正确排序取决于「真实间隔 vs `max(精度, 时钟偏差)`」,毫秒只是**把瓶颈从精度换成了时钟偏差**,换不掉。保证边界写进了 `message.proto` |
+| **输入长度上限**(2026-08-04) | 无 | `file_id ≤ 64` 字节、文本正文 `≤ 8 KiB`,超了归 `Reject` 进死信并**打出具体原因** | 见 §一 末尾。⚠️ 只查**自己列宽装不装得下**,**不查 `file_id` 的格式** —— 格式是文件服务的知识,写进这里等于它改一次命名规则、这个进程就在运行时开始拒绝合法 id,而报错还指向错的服务 |
 | **复合索引** | 两个单列索引 | `(session_id, create_time, message_id)`,并**删掉冗余的单列 session_id 索引** | 排序白嫖索引序,不用 filesort;多一个索引多一份写放大 |
 | **降级可见** | 响应只有 `success` | 每个列表响应都有 `count/cursor/has_more/partial` | 没有 `partial`,"上游挂了所以昵称空"和"这人本来就没昵称"在客户端看来一模一样。**沉默降级比报错更糟** |
 | **主动摘除注册** | 只有租约(TTL 3s) | `Registry::unregister()` + grace 间隔 | TTL 是**检测延迟**;计划内停机没理由让别人等一个超时。实测 **48ms vs 3000ms** |
@@ -351,7 +410,7 @@ google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true",
 | | 原版 | 我的 |
 |---|---|---|
 | 形态 | 1 个 `message_client.cc`(166 行)+ 2 个手工 main(`es_test` 33 行 / `mysql_test` 61 行) | 三层:`message_unit_test` / `message_direct_test` / `message_client` |
-| 数量 | 3 个打印函数 | **80 项断言用例** |
+| 数量 | 3 个打印函数 | **82 项断言用例** |
 | ⚠️ 是否真的在跑测试 | **`main` 里没有 `RUN_ALL_TESTS()`** —— 硬编码调 3 个函数,把结果 `cout` 出来人眼看 | gtest 正常注册与运行 |
 | 数据 | 硬编码 `"会话ID1"`、`"盖浇"`、2024 年的日期 | 每个 case 自己 mint 会话 id、自己清理 |
 | 顺序依赖 | 有(且依赖库里已存在的数据) | 无,任何 case 可单跑 |
@@ -360,7 +419,7 @@ google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true",
 | 并发 | 无 | `ConcurrentWritesAllLandExactlyOnce` / `ConcurrentReadsDoNotCrashOrCorrupt` |
 | 关停 | 无 | ASan 带流量 SIGTERM,两轮 0 报告 |
 
-★ **一个我觉得值得单独说的测试设计**:我把"是不是毒消息""这一页最多能要多少行""游标在哪一边"这类**判断**抽成了 `message_policy.hpp` 里的**纯函数**——没有 DB、没有时钟、没有网络。于是最值得穷举的东西**不需要架起三个服务器就能测**(39 项单测里 31 项属于这类,全部毫秒级)。熔断器同理:**时钟可注入**,8 项状态机测试里没有一次 sleep。
+★ **一个我觉得值得单独说的测试设计**:我把"是不是毒消息""这一页最多能要多少行""游标在哪一边"这类**判断**抽成了 `message_policy.hpp` 里的**纯函数**——没有 DB、没有时钟、没有网络。于是最值得穷举的东西**不需要架起三个服务器就能测**(41 项单测里 33 项属于这类,全部毫秒级)。熔断器同理:**时钟可注入**,8 项状态机测试里没有一次 sleep。
 
 ★ **另一个**:契约桩比"真服务"更有价值的地方在于**它能被杀掉**。`message_client` 里的用户服务桩是**它自己 fork 出来的子进程**——`SIGKILL` 模拟崩溃(不摘除,等租约过期)、`SIGTERM` 模拟计划内停机(摘除)。"上游没了"不是 mock 能演得像的模式。
 
@@ -406,7 +465,7 @@ google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true",
 ## 六、面试怎么讲这些差异
 
 ▎**总起(30 秒)**
-「消息存储服务是这个项目里我改动最大的一个。它是唯一一个**同时有两个入口**的服务:对外三个查询 RPC,对内从 RabbitMQ 消费落盘。我在上面修掉了 6 处重大缺陷——两个安全洞、一个静默丢消息、一个三数量级的性能问题、一个写顺序错误、一个只在关机时出现的悬垂指针,另外补了熔断、启动门禁、有序关停这些原版完全没有的东西。测试从 3 个打印函数扩到 80 项。」
+「消息存储服务是这个项目里我改动最大的一个。它是唯一一个**同时有两个入口**的服务:对外三个查询 RPC,对内从 RabbitMQ 消费落盘。我在上面修掉了 6 处重大缺陷——两个安全洞、一个静默丢消息、一个三数量级的性能问题、一个写顺序错误、一个只在关机时出现的悬垂指针,另外补了熔断、启动门禁、有序关停这些原版完全没有的东西。测试从 3 个打印函数扩到 82 项。」
 
 ▎**如果只讲一个,讲可靠性链(A 档)**
 「原版的消费回调返回 `void`,框架收到返回就无条件 ack——**处理成没成功,框架根本看不见**,所以存储失败消息照样被删。broker 给的是 at-least-once,消费端用成了 at-most-once。我改成三态:成功 ack、瞬时失败重回队列、**消息本身有问题的直接进死信**——毒消息如果无脑 requeue 会把单线程消费者彻底卡死,后面所有消息都进不来。配套三件事:重试**按故障时长分三级**、幂等用 `message_id` 唯一键、写顺序**先 MySQL 后 ES**,因为没有跨存储事务时顺序是唯一的工具。」

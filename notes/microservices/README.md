@@ -37,7 +37,7 @@
 | 12 | FileServer | [`../12-fileserver.md`](../12-fileserver.md) | [`12-fileserver-diff.md`](12-fileserver-diff.md) | ✅ `myim/` 已实现,41 项测试全绿 |
 | 13 | UserServer | ⬜ | ⬜ | ⬜ 待做(首次引入 MySQL/ODB 建表 + Redis 会话) |
 | 14 | FriendServer | ⬜ | ⬜ | ⬜ |
-| 15 | MessageServer | ✅ [`../15-message-mq.md`](../15-message-mq.md)(Message + Transmite + MQ 合篇) | ✅ [`15-message-diff.md`](15-message-diff.md) | ✅ `myim/` 已实现,80 项测试全绿 + ASan 关停验证 |
-| 16 | TransmiteServer | 🔸 同上(15 合篇) | ⬜ | ⬜ (存储侧已实现,转发侧未实现) |
+| 15 | MessageServer | ✅ [`../15-message-mq.md`](../15-message-mq.md)(存储侧 + MQ) | ✅ [`15-message-diff.md`](15-message-diff.md) | ✅ `myim/` 已实现,**82 项测试全绿** + ASan 关停验证 |
+| 16 | TransmitServer | ✅ [`../16-transmite.md`](../16-transmite.md)(独立成篇,含 A1 深挖) | ✅ [`16-transmit-diff.md`](16-transmit-diff.md) | ✅ `myim/transmit` 已实现,**37 项测试全绿**(项目第一个 MQ 生产者) |
 | 17 | GatewayServer | ⬜ | ⬜ | ⬜ (HTTP + WebSocket 混合、鉴权、协议转换) |
 | **18** | **SpeechServer** | ✅ [`../18-speech.md`](../18-speech.md) | ✅ [`18-speech-diff.md`](18-speech-diff.md) | ✅ `myim/` 已实现,51 项测试全绿(零上游调用) |

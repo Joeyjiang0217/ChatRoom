@@ -36,6 +36,20 @@
 5. **不猜 API、不猜代码。** 讲之前先读真实文件/头文件确认签名;我的质疑往往是对的,被质疑时先去核实再回答,错了就直接改正、不要辩解。
 6. **不要修改 `server/`**(老师的代码)。
 7. ★ **不要自己 commit / push。** 只有我明确说「commit 一下」「提交」时才执行,**绝不把提交当成任务的收尾动作自动做掉**。写完代码/笔记就停下来告诉我改了什么,由我决定什么时候进版本库。同理不要自己 `git add`、改分支、`amend` 已有提交、或做任何改写历史的操作。
+8. ★ **不要用「上游 / 下游」。用「调用方 / 被调方」或「依赖」。**
+
+   这两个词在本项目里**方向相反、同时成立**。对 message 服务而言:
+
+   | 视角 | 谁是它的「上游」 | 拓扑图上的方向 |
+   |---|---|---|
+   | 数据流 | transmite(消息从它流过来) | 左 |
+   | 依赖 | user 服务(它调它) | 右 |
+
+   同一个服务两个「上游」,每次都要靠上下文猜 —— 这是理解成本,不是措辞洁癖。
+
+   - **中文(讲解 / 笔记 / 面试话术)**:一律写 **调用方 / 被调方 / 依赖**,不写上游下游。
+   - **英文注释**:`myim/` 现有 150 处 `upstream` 全部指「被调方」,**含义一致,不要为这条去重构**。新写的优先 `caller` / `callee` / `dependency`;`upstream` 只留给**真正的外部第三方**(如 speech 的百度 API)——那个语境下它没有歧义。
+   - 读 `server/` 或任何别人的代码遇到「上游」,**先确认它是哪一派**再往下读。
 
 ---
 
@@ -135,11 +149,29 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 - (**protoc 3.12.4**)proto3 `optional` 是实验特性,需要 `--experimental_allow_proto3_optional`。自己写 proto 时**别用 `optional`**(message 字段本身就有 `has_xxx()`;标量想表达「未设置」用哨兵值 + 注释约定)。3.15 起转正,升级后可复查。
 - (**brpc,2026-07-28 实测**)`ServerOptions::num_threads`(即 conf 里的 `rpc_threads`)**只能往上抬,抬不下来** —— 底层 `bthread_setconcurrency` 只增不减,默认实际跑 **9 个 worker**(`8 + BTHREAD_EPOLL_THREAD_NUM`)。要真改得用 `-bthread_concurrency`,**硬下限 4**(`BTHREAD_MIN_CONCURRENCY`)。验证方法:启动后遍历 `/proc/self/task` 数 `brpc_wkr` 开头的线程。
 - (**brpc**)信道默认 `max_retry=3` 且**退避为 0**(立刻重发),而 `ELIMIT`(brpc 内建 `max_concurrency` 的返回值)**在重试白名单里**。所以**限流必须用业务错误码返回**,否则框架会把请求重试到别的节点 —— 若各节点共享同一份上游配额,限流就变成流量放大器。调用方最保险:`cntl.set_max_retry(0)`。
+  - ★ 配套坑(**2026-08-04 查 `retry_policy.cpp:25-43` 确认**):白名单是 `EFAILEDSOCKET / EEOF / EHOSTDOWN / ELOGOFF / ETIMEDOUT / ELIMIT / ENOENT / EPIPE / ECONNREFUSED / ECONNRESET / ENODATA / EOVERCROWDED / EH2RUNOUTSTREAMS`。**`ERPCTIMEDOUT`(RPC 超时)不在里面** —— 源码那行注释 `// This is not timeout of RPC.` 就是在澄清这个。**但连接重置和对端进程退出在里面**,而那恰好是「服务端很可能已经把活干完了,只是响应没送回来」的场景。⇒ **任何有副作用的 RPC 都不能依赖框架默认重试**;要么 `set_max_retry(0)`,要么让操作幂等,而**幂等键必须来自重试边界之外**(在被重试的代码里 `uuid()` 一个新 id = 幂等永不生效)。
 - (**libcurl 7.81**)`curl_global_init` **不是线程安全的**(7.84 起才是)。多线程用 curl 前必须在 `main` 里显式调一次,别依赖 `curl_easy_init` 的隐式初始化,否则首批并发请求会踩初始化竞态。
 - etcd-cpp-apiv3 在进程退出时会打 `watcher does't exit normally`,是库内部的无害消息,`Cancel()+Wait()` 也消不掉。
 - 生成的 `.pb.h/.pb.cc` 放构建目录,不进源码树。ODB 生成的 `*-odb.{hxx,ixx,cxx}` / `*.sql` 同理。
 - (**Ubuntu 22.04 的 libmysqlclient-dev 8.0.46,2026-07-31 实测**)`<mysql/mysql.h>` 声明了一堆返回 `enum net_async_status` 的函数,却**没有 include 定义它的 `<mysql/plugin_auth_common.h>`** → 任何碰到 mysql.h 的 TU 都报 `use of enum 'net_async_status' without previous declaration`。而 `odb/mysql/query.hxx` 会拉进 mysql.h,所以每个 ODB 生成的 `.cxx` 都编不过。这是**发行版打包 bug**,唯一的外部修法是强制预包含:CMake 里 `target_compile_options(<tgt> PUBLIC -include mysql/plugin_auth_common.h)`。升级 libmysqlclient 后复查。
 - (**AMQP-CPP,2026-07-31 实测**)`Channel::reject(uint64_t tag, int flags)` 第二个参数是 **flags 不是 bool**,实测 `AMQP::multiple=16384 / AMQP::requeue=32768`。写 `reject(tag, true)` 会隐式转成 `1`,**不是任何一个 flag**,等价于 `requeue=false` —— **行为和"重回队列"完全相反,消息会被丢弃/进死信**。编译器不报警。必须写 `reject(tag, AMQP::requeue)`。
+- ★ (**AMQP-CPP,2026-08-04 实测**)**队列和交换机默认不是 durable,消息默认不是 persistent** —— 两个都要显式开,而且**只开一个等于没开**。
+  - `declareQueue(name, const Table &args)` 这个重载(`channel.h:302`)内部是 `declareQueue(name, 0, args)`,**`flags = 0` 就是 transient**;`declareExchange(name, type)` 同理。`AMQP::durable` 在 `flags.h:23` 摆着,不写就没有。**broker 一重启,队列本身消失,里面所有消息随它一起消失。**
+  - 消息要用 `AMQP::Envelope` + `setPersistent()`(= `delivery_mode=2`,`metadata.h:328`);裸 `publish(exchange, key, std::string)` 不带这个。**durable 队列装 transient 消息 → 重启后队列还在、消息没了;persistent 消息在 transient 队列 → 队列都没了。**
+  - ⚠️ `AMQP::Envelope` **不拷贝 body**,只存裸指针(`envelope.h:50` 原文要求 body 在 Envelope 生命周期内有效)。别拿临时对象构造它。
+  - ⚠️ **durable 和死信参数一样,是声明时固化、事后改不了的**:重新声明属性不同的已存在实体 → `PRECONDITION_FAILED`。如果声明失败的处理是 `abort()`(我的封装就是),**沿用旧名字不是「升级失败」,是新版本二进制启动时崩溃循环**。⇒ 给已有部署加持久化 = **换实体名**(我加了 `_v2` 后缀)。
+  - 验证方法(别靠测试推断):`rabbitmqctl list_queues name durable`;消息的 `delivery_mode` 用管理 API `POST /api/queues/%2F/<queue>/get` 看 `properties`。
+- ★★ (**AMQP-CPP,2026-08-04 实测**)**AMQP-CPP 是单线程设计:所有信道操作必须在跑事件循环的那个线程上做。** 从多个线程并发调 `Channel::publish`,交错写出的 AMQP 帧流是畸形的 → broker 关掉信道 → `_state` 离开 `state_ready` → **之后每一次 publish 都返回 false**(`channelimpl.h:268` 的 `usable()`)。
+  - ⚠️ **故障形状很坏**:不崩溃、不报错、消息不损坏,只是**服务在第一波并发之后悄悄不再产出**,而且**永久不恢复**。实测 4 线程 × 15 条,只有 4 条成功。
+  - **消费端天然安全,生产端不安全**:消费回调本来就是事件循环线程调起来的;而 RPC handler 跑在 brpc 的多个 worker 线程上。**同一个封装换一端用,线程模型的假设就变了。**
+  - 修法:`publish()` 只把消息推进加锁队列 + `ev_async_send` 唤醒;真正的 `_channel->publish` 在循环线程的回调里做。队列**必须有上限**,否则 broker 一挂就把「broker 故障」变成「OOM 被杀」。
+- ★ (**libev + AMQP-CPP,2026-08-04 实测**)`EV_DEFAULT` 是**进程级全局单例**。如果一个类在构造时 `_loop = EV_DEFAULT` 然后起线程跑 `ev_run(_loop, 0)`,那么**同一进程里存在两个该类的实例 = 两个线程在同一个 loop 上跑 `ev_run`**,libev 直接断言退出:
+  ```
+  ev.c:4027: ev_run: Assertion `("libev: ev_loop recursion during release detected", loop_done != EVBREAK_RECURSE)' failed.
+  ```
+  - 修法:`ev_loop_new(EVFLAG_AUTO)` 给每个实例一个私有 loop;析构时**先 reset 持有 loop 的对象(handler/connection/channel),再 `ev_loop_destroy`** —— 隐式成员析构发生在析构函数体**之后**,不显式 reset 就会在 loop 已销毁后才拆连接。
+  - ⚠️ **为什么会一直躺着不暴露**:只要「同时只有一个实例」这个偶然事实成立就没事。老师的 `server/common/rabbitmq.hpp:19` 也是 `EV_DEFAULT`,我照抄时继承了。**是转发服务的测试逼出来的** —— 它是生产者,每个用例都得自己起一个私有队列的消费者去读回发出去的字节,于是第一次跑就崩。
+  - 一般规律:**一个自己起事件循环的类型,必须自己拥有那个循环。** 拿进程级单例当私有资源,是在让「现在只有一个实例」替代码撑着。
 - (**MySQL 8.0**)MySQL 的 `utf8` 是 `utf8mb3` 别名,每字符最多 3 字节,**存不了 emoji**(4 字节)。**连接字符集**设成 `utf8` 时,即使列是 utf8mb4 也会在客户端→服务端这一步失败(errno 1366)。IM 项目必须用 `utf8mb4`。
 - (**Elasticsearch**)`ESSearch` 不显式设 `size` 时 ES **默认只返 10 条**,不报错、不告警 —— 静默截断。任何搜索封装都必须强制传 size。
 - (**Elasticsearch 7.17,2026-07-31 实测**)想把字段设成「存但不可搜」要写 `index: false`,**不是 `enabled: false`** —— `enabled` 只对 `object` 字段和 `_source` 有效,写在 keyword 上 ES 会**整份 mapping 拒绝**:`unknown parameter [enabled] on mapper [...] of type [keyword]`。同理 `analyzer` 只能给 `text`,给 keyword 也会被拒。
@@ -246,18 +278,20 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 
 ## 六、进度
 
-**已完成复习**:1 gflags / 2 gtest / 3 spdlog / 4 etcd / 5 brpc / 6 ES / 7 cpp-httplib / 8 websocketpp / 9 Redis / 10 ODB / 11 RabbitMQ / 12 **FileServer(第一个完整微服务,五角度模板)** / 18 **SpeechServer(2026-07-28,第一个「依赖外部付费 API」的服务)**;另有 13 短信、14 语音识别已讲解但未出笔记。
+**已完成复习**:1 gflags / 2 gtest / 3 spdlog / 4 etcd / 5 brpc / 6 ES / 7 cpp-httplib / 8 websocketpp / 9 Redis / 10 ODB / 11 RabbitMQ / 12 **FileServer(第一个完整微服务,五角度模板)** / 15 **MessageStoreServer** / 16 **TransmiteServer(2026-08-04,第一个「先复习、实现留后」的服务)** / 18 **SpeechServer(2026-07-28,第一个「依赖外部付费 API」的服务)**;另有 13 短信、14 语音识别已讲解但未出笔记。
 
-**已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿;`myim/` SpeechServer(2026-07-28)—— 51 项测试全绿;`myim/` **MessageStoreServer(2026-08-01)—— 39(单测)+ 33(直连集成)+ 8(服务发现集成)= 80 项全绿**,另有 ASan 关停验证。
+**已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿;`myim/` SpeechServer(2026-07-28)—— 51 项测试全绿;`myim/` **MessageStoreServer(2026-08-01,2026-08-04 复审补 3 处)—— 41 + 33 + 8 = 82 项全绿**,另有 ASan 关停验证;`myim/` **TransmitServer(2026-08-04)—— 18(单测)+ 11(直连集成)+ 8(端到端)= 37 项全绿**。第一个 **MQ 生产者**,也是第一个「测试必须自己起消费者才能验证产出」的服务。
 
 **待办(按顺序)**:
 
-> ⚠️ **顺序跟课件走,不按架构依赖排。** 之前排的「user 优先」是错的 —— `material/` 里最后一份服务课件就是 `18.MessageStoreServer.pdf`,**根本没有 user 的课件**。老师的顺序是 file → speech → message store。
+> ⚠️ **顺序跟课件走,不按架构依赖排。** 之前排的「user 优先」是错的 —— `material/` 里的服务课件顺序是 file → speech → message store → **`19.MessageTransmitServer设计与实现.pdf`**,**始终没有 user 的课件**。
 
-1. ~~实现 `myim/message`~~ —— 2026-08-01 完成(Phase 1–6 全部走完)。第一个「全家桶」服务:MySQL/ODB + ES + RabbitMQ 消费 + 跨服务调用 + 熔断 + 启动门禁 + 有序关停
-2. **写 MessageServer 的两份笔记** —— `notes/15-message-mq.md` **扩写**成完整篇(不新开文件)+ `notes/microservices/15-message-diff.md`
-3. 英文简历项目段 + `myim/README.md` 升级成项目级(现在标题还是单服务的 "File Storage Microservice")
-4. 进入 **user** 服务(深挖模式)—— 等课件
+1. ~~实现 `myim/message`~~ —— 2026-08-01 完成(Phase 1–6 全部走完)。第一个「全家桶」服务
+2. ~~写 MessageServer 的两份笔记~~ —— 完成
+3. ~~复习 TransmiteServer + 写 `notes/16-transmite.md`~~ —— 2026-08-04 完成(五角度 + A1 深挖 + `receipt-spec.md` 评审)
+4. ~~实现 `myim/transmit`~~ —— 2026-08-04 完成(Phase 0–6 全部走完)
+5. 英文简历项目段 + `myim/README.md` 升级成项目级(现在标题还是单服务的 "File Storage Microservice")
+6. 进入 **user** 服务(深挖模式)—— 等课件
 
 **实现 message 时新做出来、笔记里要写的东西**(都是自己写的、跑过测试的,不是分析出来的):
 
@@ -266,8 +300,17 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 - **有序关停** + `Registry::unregister()`(主动摘除,实测 23–94ms,对比租约 TTL 3s)。
 - ⚠️ 这一条是**实现时才发现的真 bug**,见下面「已知的坑」新增项:brpc 的 SIGTERM 默认不接管。
 
+**2026-08-04 复审 `myim/message` 查出并已修的 3 处**(设计转发服务时回头审自己的代码,当时它已 80 项测试全绿、已提交):
+
+- **队列/交换机不是 durable、消息不是 persistent** —— broker 重启就全没。已修(四个实体加 `AMQP::durable`,`publish` 走 `Envelope + setPersistent()`,实体名加 `_v2`)。详见「已知的坑」新增项。
+- **`validateEnvelope` 给三个 id 都查了长度,`file_id` 漏了一个** —— 超长 → MySQL 1406 → 归 `Reject` → 进死信,而客户端早已收到「发送成功」。已修。
+- **文本正文没有长度上限**(`_content` 是 `TEXT`,65,535 字节)—— 同一个静默丢失路径。已修,上限 **8 KiB**。
+- ★ **共同点:三条都是「客户端收到成功、消息却进死信或随 broker 消失」。** 测试没抓到是有原因的:**测试覆盖逻辑,不覆盖「broker 重启」这类运维事件,也不会去试超长输入。** 教训 → **做完一个服务不等于审完它,最好的复审时机是设计它的调用方/被调方的时候。**
+- 顺带落地:**时间戳改毫秒**(`common/utils.hpp` 的 `nowMs()` 一处决定单位),顺序保证边界写进 `message.proto`。
+
 **回补项**:
 
 - 12 号笔记应补上、同样适用于 FileServer 的三条 —— 实际跑 9 个 worker、峰值内存要 ×9、批量请求串行处理会独占一个 worker。
+- 15 号笔记正文尚未逐处回填上面这 3 处改动(顶部已加指针,以 16 号 §四.3 和 15-diff §一.7 为准)。
 - 15 号笔记 §A.4 的修复示意代码 **`_channel->reject(tag, true)` 是错的**。AMQP-CPP 的签名是 `reject(uint64_t, int flags)`,实测 `AMQP::multiple=16384 / AMQP::requeue=32768`,所以 `true`(=1)不是任何一个 flag,等于 `requeue=false` —— **行为和注释完全相反,它会丢消息而不是重回队列**。正确写法 `_channel->reject(tag, AMQP::requeue)`。
 - ★ **`chat_session_member` 表是借放在 `myim/message` 里的。** 这张表(会话成员)架构上**归属 friend 服务**,message 服务只读它来做授权校验(判断请求者是不是该会话的成员)。因为 friend 服务还没实现,先由 message 服务建表并只读。**等 `myim/friend` 实现后,要把这里换成调用 friend 服务的 RPC,并把建表职责移过去。** 代码里对应位置要留 `TODO(friend-service)` 注释。
