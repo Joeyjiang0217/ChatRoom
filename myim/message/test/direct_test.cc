@@ -77,10 +77,16 @@ std::string uniqueSession(const char *tag) {
            std::to_string(::time(nullptr)) + "-" + std::to_string(n.fetch_add(1));
 }
 
+// Base timestamp for every message these tests construct. MILLISECONDS since the
+// epoch, matching MessageInfo.timestamp -- cases that care about ordering offset
+// from this rather than writing bare literals, so the unit is stated once and the
+// intervals between messages stay readable.
+constexpr long long kTsBase = 1700000000000;
+
 // Builds the queue payload the transmit service would publish.
 MessageEnvelope makeText(const std::string &ssid, const std::string &uid,
                          const std::string &mid, const std::string &body,
-                         long long ts = 1700000000) {
+                         long long ts = kTsBase) {
     MessageEnvelope env;
     env.set_request_id("rid-" + mid);
     MessageInfo *m = env.mutable_message();
@@ -290,7 +296,7 @@ TEST_F(MessageTest, AnEmptyConversationIsNotAnError) {
 TEST_F(MessageTest, ResultsComeBackOldestFirst) {
     for (int i = 1; i <= 5; ++i)
         ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-o" + std::to_string(i),
-                                "body " + std::to_string(i), 1700000000 + i)),
+                                "body " + std::to_string(i), kTsBase + i)),
                   ConsumeResult::Ok);
     auto rsp = recent(_ssid, _uid);
     ASSERT_EQ(rsp.msg_list_size(), 5);
@@ -298,14 +304,21 @@ TEST_F(MessageTest, ResultsComeBackOldestFirst) {
         EXPECT_EQ(rsp.msg_list(i).message_id(), _ssid + "-o" + std::to_string(i + 1));
 }
 
-TEST_F(MessageTest, PagingSameSecondMessagesLosesNothing) {
-    // Timestamps have one-second resolution and an active group produces several
-    // messages per second. A cursor on time alone either skips every message
-    // sharing the cursor's second (with `<`) or returns them twice (with `<=`).
-    const long long same_second = 1700009999;
+TEST_F(MessageTest, PagingMessagesSharingATimestampLosesNothing) {
+    // create_time is not unique, so ordering on it alone is not a total order,
+    // and a cursor over a non-total order is broken both ways: `<` skips every
+    // message sharing the cursor's timestamp, `<=` returns them all again. The
+    // tie-breaker on message_id is what fixes it.
+    //
+    // Note this case did NOT become obsolete when timestamps moved from seconds
+    // to milliseconds. Finer resolution makes collisions rarer, not impossible --
+    // and "rarer" is the worst thing a correctness bug can be, because it passes
+    // every test run and then shows up in the busiest conversations. The test
+    // forces the collision instead of hoping for one.
+    const long long shared_ts = kTsBase + 9999;
     for (int i = 1; i <= 5; ++i)
         ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-s" + std::to_string(i),
-                                "b", same_second)), ConsumeResult::Ok);
+                                "b", shared_ts)), ConsumeResult::Ok);
 
     std::vector<std::string> seen;
     MsgCursor cursor;
@@ -326,15 +339,15 @@ TEST_F(MessageTest, PagingSameSecondMessagesLosesNothing) {
 TEST_F(MessageTest, HistoryRangeIsInclusiveOnBothEnds) {
     for (int i = 0; i < 5; ++i)
         ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-h" + std::to_string(i),
-                                "b", 1700000100 + i)), ConsumeResult::Ok);
+                                "b", kTsBase + 100 + i)), ConsumeResult::Ok);
 
     GetHistoryMsgReq req;
     GetHistoryMsgRsp rsp;
     req.set_request_id("rid-hist");
     req.set_user_id(_uid);
     req.set_chat_session_id(_ssid);
-    req.set_start_time(1700000101);
-    req.set_over_time(1700000103);
+    req.set_start_time(kTsBase + 101);
+    req.set_over_time(kTsBase + 103);
     req.set_count(20);
     g_infra->svc->GetHistoryMsg(nullptr, &req, &rsp, nullptr);
     ASSERT_TRUE(rsp.success()) << rsp.errmsg();
@@ -344,7 +357,7 @@ TEST_F(MessageTest, HistoryRangeIsInclusiveOnBothEnds) {
 TEST_F(MessageTest, PageSizeIsClampedServerSide) {
     for (int i = 0; i < 5; ++i)
         ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-c" + std::to_string(i),
-                                "b", 1700000200 + i)), ConsumeResult::Ok);
+                                "b", kTsBase + 200 + i)), ConsumeResult::Ok);
     auto rsp = recent(_ssid, _uid, 1000000);  // caller asks for everything
     EXPECT_LE(rsp.msg_list_size(), kMaxPageSize);
 }
@@ -377,7 +390,7 @@ TEST_F(MessageTest, SearchIsNotSilentlyTruncatedAtTen) {
     // never sets it caps every result set at 10 with no error and no log line.
     for (int i = 0; i < 15; ++i)
         ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-t" + std::to_string(i),
-                                "distinctive haystack token", 1700000300 + i)),
+                                "distinctive haystack token", kTsBase + 300 + i)),
                   ConsumeResult::Ok);
     ASSERT_TRUE(esRefresh(g_infra->es, FLAGS_es_index));
 
@@ -427,7 +440,7 @@ TEST_F(MessageTest, SenderProfilesAreFetchedInOneBatchCall) {
     ASSERT_TRUE(g_infra->members->add(_ssid, peer));
     for (int i = 0; i < 20; ++i) {
         auto env = makeText(_ssid, (i % 2) ? peer : _uid,
-                            _ssid + "-b" + std::to_string(i), "b", 1700000400 + i);
+                            _ssid + "-b" + std::to_string(i), "b", kTsBase + 400 + i);
         ASSERT_EQ(feed(env), ConsumeResult::Ok);
     }
 
@@ -480,8 +493,8 @@ TEST_F(MessageTest, PartialBatchResponsesAreReportedNotPapperedOver) {
     // client with no way to tell.
     const std::string peer = "u-peer2-" + _ssid;
     ASSERT_TRUE(g_infra->members->add(_ssid, peer));
-    ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-p1", "a", 1700000500)), ConsumeResult::Ok);
-    ASSERT_EQ(feed(makeText(_ssid, peer, _ssid + "-p2", "b", 1700000501)), ConsumeResult::Ok);
+    ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-p1", "a", kTsBase + 500)), ConsumeResult::Ok);
+    ASSERT_EQ(feed(makeText(_ssid, peer, _ssid + "-p2", "b", kTsBase + 501)), ConsumeResult::Ok);
 
     g_infra->fake_user->setMode(FakeUserService::Mode::Partial);
     auto rsp = recent(_ssid, _uid);
@@ -639,7 +652,7 @@ TEST_F(MessageTest, LastMessageOfManySessionsTakesOneCall) {
         sessions.push_back(ss);
         for (int i = 0; i < 3; ++i)
             ASSERT_EQ(feed(makeText(ss, _uid, ss + "-m" + std::to_string(i),
-                                    "body " + std::to_string(i), 1700000600 + i)),
+                                    "body " + std::to_string(i), kTsBase + 600 + i)),
                       ConsumeResult::Ok);
     }
 
@@ -689,7 +702,7 @@ TEST_F(MessageTest, SessionsTheCallerDoesNotBelongToAreOmitted) {
 TEST_F(MessageTest, ResponsesCarryIdsRatherThanAttachmentBytes) {
     for (int i = 0; i < 20; ++i) {
         auto env = makeText(_ssid, _uid, _ssid + "-i" + std::to_string(i), "x",
-                            1700000700 + i);
+                            kTsBase + 700 + i);
         env.mutable_message()->mutable_content()->mutable_image()
             ->set_file_id("file-" + std::to_string(i));
         ASSERT_EQ(feed(env), ConsumeResult::Ok);
@@ -723,7 +736,7 @@ TEST_F(MessageTest, ConcurrentWritesAllLandExactlyOnce) {
             for (int i = 0; i < kPer; ++i) {
                 auto env = makeText(_ssid, _uid,
                                     _ssid + "-w" + std::to_string(t) + "-" + std::to_string(i),
-                                    "b", 1700000800 + i);
+                                    "b", kTsBase + 800 + i);
                 if (feed(env) == ConsumeResult::Ok) ++ok;
             }
         });
@@ -738,7 +751,7 @@ TEST_F(MessageTest, ConcurrentWritesAllLandExactlyOnce) {
 TEST_F(MessageTest, ConcurrentReadsDoNotCrashOrCorrupt) {
     for (int i = 0; i < 10; ++i)
         ASSERT_EQ(feed(makeText(_ssid, _uid, _ssid + "-r" + std::to_string(i),
-                                "b", 1700000900 + i)), ConsumeResult::Ok);
+                                "b", kTsBase + 900 + i)), ConsumeResult::Ok);
     std::vector<std::thread> ts;
     std::atomic<int> good{0};
     for (int t = 0; t < 8; ++t)
@@ -777,7 +790,7 @@ TEST_F(MessageTest, QueueRoundTripDeadLettersPoisonAndKeepsGoing) {
 
     ASSERT_TRUE(mq.publish(ex, "not a protobuf at all", "t"));
     ASSERT_TRUE(mq.publish(ex, makeText(_ssid, _uid, _ssid + "-q1", "first").SerializeAsString(), "t"));
-    ASSERT_TRUE(mq.publish(ex, makeText(_ssid, _uid, _ssid + "-q2", "second", 1700001000).SerializeAsString(), "t"));
+    ASSERT_TRUE(mq.publish(ex, makeText(_ssid, _uid, _ssid + "-q2", "second", kTsBase + 1000).SerializeAsString(), "t"));
     std::this_thread::sleep_for(std::chrono::seconds(2));
     mq.stop();
 

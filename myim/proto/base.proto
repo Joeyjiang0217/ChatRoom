@@ -97,10 +97,43 @@ message MessageContent {
 }
 
 // A fully assembled message as returned to clients.
+//
+// Design notes on `timestamp`, which is also the ordering key for the whole
+// system:
+//
+//   · MILLISECONDS, not seconds. Seconds are too coarse for the one case a user
+//     actually notices: the same person sending two messages a few hundred
+//     milliseconds apart. At second resolution both land in the same value, the
+//     ordering key ties, and the display order falls through to message_id --
+//     which is effectively random, so the two lines appear reversed half the
+//     time. Milliseconds put the resolution an order of magnitude below the
+//     interval that matters.
+//
+//   · This does NOT make ordering correct, and claiming so would be wrong.
+//     Whether two messages sort correctly depends on their real interval versus
+//     max(timestamp resolution, clock skew between instances). Going to
+//     milliseconds retires the first term and leaves the second -- clock skew is
+//     the new floor and no amount of extra precision moves it. Finer precision
+//     buys accuracy only up to the point where it starts faithfully recording
+//     the difference between two machines' clocks.
+//
+//   · Assigned by the TRANSMIT SERVICE, not the client: a client-supplied
+//     timestamp is an ordering key under the user's control, so changing the
+//     device clock would pin a message to the top of the conversation forever.
+//
+//   · Assigned at the FIRST LINE of the handler, before any query or RPC.
+//     Anything between "the request arrived" and "the clock was read" is
+//     variable delay that can reorder two messages relative to their arrival --
+//     the reference implementation reads the clock after a full round trip to
+//     the user service, so a slow lookup for one message is enough to invert it
+//     against a later one.
+//
+// The guarantees that follow are stated in message.proto; the ones this system
+// does NOT offer (per-session total order under clock skew) are listed there too.
 message MessageInfo {
     string         message_id      = 1;
     string         chat_session_id = 2;
-    int64          timestamp       = 3;  // seconds since epoch
+    int64          timestamp       = 3;  // milliseconds since epoch
     UserInfo       sender          = 4;
     MessageContent content         = 5;
 }
@@ -117,12 +150,19 @@ message MessageInfo {
 // keyset cursor is also O(1) rather than scanning and discarding every skipped
 // row.
 //
-// Why the cursor needs BOTH fields: timestamps in this system have one-second
-// resolution, and a busy group chat produces several messages per second. With
-// create_time alone, "< cursor" skips every other message in the same second
-// and "<= cursor" returns them twice. message_id breaks the tie, making the
-// ordering key total. The matching composite index is
+// Why the cursor needs BOTH fields: create_time is not unique, so ordering on it
+// alone is not a TOTAL order -- and a pagination predicate over a non-total order
+// is broken in both directions. With create_time alone, "< cursor" skips every
+// message sharing the cursor's timestamp and "<= cursor" returns them all again.
+// message_id breaks the tie. The matching composite index is
 // (session_id, create_time, message_id).
+//
+// ⚠️ This is NOT a consequence of coarse timestamps, and moving create_time from
+// seconds to milliseconds did not make it optional. Milliseconds make collisions
+// rarer, not impossible, and "rarer" is the worst property a correctness bug can
+// have: it survives every test run and appears in production, in busy group
+// chats, where it is hardest to reproduce. The tie-breaker is required for any
+// finite resolution.
 message MsgCursor {
     int64  create_time = 1;
     string message_id  = 2;

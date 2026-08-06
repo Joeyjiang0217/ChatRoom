@@ -20,14 +20,15 @@
 
 #include "message.hxx"
 #include "message-odb.hxx"
-#include "chat_session_member.hxx"
-#include "chat_session_member-odb.hxx"
 #include "index_backlog.hxx"
 #include "index_backlog-odb.hxx"
 
 #include "mysql.hpp"
 #include "message_policy.hpp"
 #include "logger.hpp"
+// chat_session_member moved to common/ once the transmit service needed it too:
+// two services reading one borrowed table, so it belongs to neither.
+#include "session_member_table.hpp"
 
 namespace chat_im {
 
@@ -242,70 +243,6 @@ private:
         return page;
     }
 
-    std::shared_ptr<odb::core::database> _db;
-};
-
-// ============================================================================
-//  Session membership -- the authorization check
-// ============================================================================
-
-// ⚠️ Reads a table owned by the friend service. See odb/chat_session_member.hxx.
-// TODO(friend-service): replace with an RPC once that service exists.
-class ChatSessionMemberTable {
-public:
-    using ptr = std::shared_ptr<ChatSessionMemberTable>;
-    explicit ChatSessionMemberTable(const std::shared_ptr<odb::core::database> &db)
-        : _db(db) {}
-
-    // Returns false both when the user is not a member and when the check could
-    // not be performed. Failing closed is the only safe default for an
-    // authorization check: an error must never read as permission.
-    bool isMember(const std::string &ssid, const std::string &uid) {
-        try {
-            typedef odb::query<ChatSessionMember> q;
-            odb::transaction t(_db->begin());
-            auto r = _db->query<ChatSessionMember>(q::session_id == ssid &&
-                                                   q::user_id == uid);
-            const bool found = (r.begin() != r.end());
-            t.commit();
-            return found;
-        } catch (const std::exception &e) {
-            LOG_ERROR("membership check failed for {}/{}: {}", ssid, uid, e.what());
-            return false;
-        }
-    }
-
-    // See MessageTable::probe(). This one matters even more, because a failure
-    // here does not stop the service -- it silently denies every read, since the
-    // check fails closed.
-    bool probe() {
-        try {
-            typedef odb::query<ChatSessionMember> q;
-            odb::transaction t(_db->begin());
-            auto r = _db->query<ChatSessionMember>(q::session_id == "__probe__");
-            (void)(r.begin() == r.end());
-            t.commit();
-            return true;
-        } catch (const std::exception &e) {
-            LOG_ERROR("chat_session_member table probe failed: {}", e.what());
-            return false;
-        }
-    }
-
-    bool add(const std::string &ssid, const std::string &uid) {
-        try {
-            ChatSessionMember m(ssid, uid);
-            odb::transaction t(_db->begin());
-            _db->persist(m);
-            t.commit();
-            return true;
-        } catch (const std::exception &e) {
-            // Already a member is not a failure.
-            return classifyDbException(e) == DbResult::Duplicate;
-        }
-    }
-
-private:
     std::shared_ptr<odb::core::database> _db;
 };
 

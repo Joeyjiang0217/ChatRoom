@@ -37,13 +37,15 @@
 --mq_host=127.0.0.1:5672
 --mq_user=guest
 --mq_pswd=guest
---mq_exchange=chat_im_msg_exchange
---mq_queue=chat_im_msg_queue
+# The _v2 suffix marks the generation that is declared DURABLE. Durability and
+# queue arguments are both fixed when an entity is created, so turning them on
+# means new names -- re-declaring an existing entity with different properties
+# fails with PRECONDITION_FAILED and the service aborts on startup.
+--mq_exchange=chat_im_msg_exchange_v2
+--mq_queue=chat_im_msg_queue_v2
 --mq_binding_key=chat_im_msg
-# Dead-letter pair. Queue arguments are fixed at declaration time, so changing
-# these on an existing deployment needs new queue names, not edited values.
---mq_dlx_exchange=chat_im_msg_dlx
---mq_dlq_queue=chat_im_msg_dlq
+--mq_dlx_exchange=chat_im_msg_dlx_v2
+--mq_dlq_queue=chat_im_msg_dlq_v2
 # Bounds how many unacknowledged messages the broker pushes at once. Without a
 # limit it streams the whole backlog into client memory, which turns a recovery
 # after an outage into an out-of-memory kill.

@@ -31,11 +31,21 @@ DEFINE_string(es_index, "chat_im_message", "Elasticsearch index for message sear
 DEFINE_string(mq_host, "127.0.0.1:5672", "RabbitMQ host");
 DEFINE_string(mq_user, "guest", "RabbitMQ user");
 DEFINE_string(mq_pswd, "guest", "RabbitMQ password");
-DEFINE_string(mq_exchange, "chat_im_msg_exchange", "exchange to bind");
-DEFINE_string(mq_queue, "chat_im_msg_queue", "queue to consume from");
+// ⚠️ The `_v2` suffixes are not decoration. Exchanges and queues are now
+// declared durable, and durability is fixed when an entity is created: declaring
+// an existing transient entity as durable fails with PRECONDITION_FAILED, and
+// declareComponents() abort()s on a declaration error. Reusing the v1 names
+// would therefore not "upgrade" anything -- the new build would crash-loop
+// against entities the old build created. Changing a declaration-time property
+// means a new name, every time.
+//
+// The binding key keeps its name: it is a routing argument, not a declared
+// entity, so nothing about it is fixed at creation.
+DEFINE_string(mq_exchange, "chat_im_msg_exchange_v2", "exchange to bind");
+DEFINE_string(mq_queue, "chat_im_msg_queue_v2", "queue to consume from");
 DEFINE_string(mq_binding_key, "chat_im_msg", "binding key");
-DEFINE_string(mq_dlx_exchange, "chat_im_msg_dlx", "dead-letter exchange");
-DEFINE_string(mq_dlq_queue, "chat_im_msg_dlq", "dead-letter queue");
+DEFINE_string(mq_dlx_exchange, "chat_im_msg_dlx_v2", "dead-letter exchange");
+DEFINE_string(mq_dlq_queue, "chat_im_msg_dlq_v2", "dead-letter queue");
 DEFINE_int32(mq_prefetch, 16, "max unacknowledged messages the broker may push at once");
 
 // --- rpc / discovery ---------------------------------------------------------

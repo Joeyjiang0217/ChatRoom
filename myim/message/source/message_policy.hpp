@@ -10,6 +10,7 @@
 #include <string>
 #include "base.pb.h"
 #include "consume_result.hpp"
+#include "message_limits.hpp"
 
 namespace chat_im {
 
@@ -69,11 +70,16 @@ inline bool deriveMessageType(const MessageContent &c, MessageType *out) {
 // `why` is filled in on rejection: the dead-letter queue keeps the payload, but
 // nothing in AMQP carries a reason, so if this text is not logged here the
 // reason is lost.
-// Identifier columns are VARCHAR(64). Checking the width here rather than
-// letting MySQL do it turns a driver-level error into a specific reason: the
-// database's complaint is "data too long for column 'user_id'", which says
-// nothing about which message caused it or why the value was that long.
-inline constexpr std::size_t kMaxIdLen = 64;
+// kMaxIdLen and kMaxTextBytes come from common/message_limits.hpp, which this
+// file includes. They are shared with the transmit service on purpose: the
+// producer and the consumer of the queue have to enforce the same numbers, or a
+// message passes one and is dead-lettered by the other after the sender has
+// already been told it was sent. See that header for the full argument.
+//
+// ⚠️ This service checks anyway, even though the producer checks first. The
+// queue can hold bytes serialised by an older build of the producer, and a
+// consumer that assumes its input was validated is trusting a contract that is
+// versioned asynchronously.
 
 inline ConsumeResult validateEnvelope(const MessageEnvelope &env, std::string *why) {
     if (env.has_message() == false) {
@@ -115,34 +121,53 @@ inline ConsumeResult validateEnvelope(const MessageEnvelope &env, std::string *w
 
     // Per-type requirements. A text message with no text and a file message
     // with no file id are both unrenderable, and no retry changes that.
+    //
+    // The three attachment types share their checks, so the switch only picks
+    // out which field to look at. Note what is deliberately NOT checked: the
+    // SHAPE of a file_id. That format belongs to the file service, and encoding
+    // it here would mean a naming change over there silently starts rejecting
+    // valid ids in this process, at runtime, with an error pointing at the wrong
+    // service. What this service may legitimately assert is what its OWN storage
+    // can hold -- the column is VARCHAR(64).
+    const std::string *file_id = nullptr;
+    const char *kind = nullptr;
     switch (type) {
         case MessageType::TEXT:
             if (m.content().text().content().empty()) {
                 *why = "text message has empty content";
                 return ConsumeResult::Reject;
             }
+            if (m.content().text().content().size() > kMaxTextBytes) {
+                *why = "text body exceeds " + std::to_string(kMaxTextBytes) + " bytes";
+                return ConsumeResult::Reject;
+            }
             break;
         case MessageType::IMAGE:
-            if (m.content().image().file_id().empty()) {
-                *why = "image message has empty file_id";
-                return ConsumeResult::Reject;
-            }
+            file_id = &m.content().image().file_id();
+            kind    = "image";
             break;
         case MessageType::FILE:
-            if (m.content().file().file_id().empty()) {
-                *why = "file message has empty file_id";
-                return ConsumeResult::Reject;
-            }
+            file_id = &m.content().file().file_id();
+            kind    = "file";
             break;
         case MessageType::SPEECH:
-            if (m.content().speech().file_id().empty()) {
-                *why = "speech message has empty file_id";
-                return ConsumeResult::Reject;
-            }
+            file_id = &m.content().speech().file_id();
+            kind    = "speech";
             break;
         default:
             *why = "unknown message type";
             return ConsumeResult::Reject;
+    }
+    if (file_id != nullptr) {
+        if (file_id->empty()) {
+            *why = std::string(kind) + " message has empty file_id";
+            return ConsumeResult::Reject;
+        }
+        if (file_id->size() > kMaxIdLen) {
+            *why = std::string(kind) + " message file_id exceeds " +
+                   std::to_string(kMaxIdLen) + " bytes";
+            return ConsumeResult::Reject;
+        }
     }
 
     return ConsumeResult::Ok;

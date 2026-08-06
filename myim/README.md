@@ -10,13 +10,16 @@ discovery — no caller anywhere contains a hardcoded address.
 | [`file/`](file/) | 10002 | stores and retrieves binary blobs by server-minted id | on-disk |
 | [`speech/`](speech/) | 10001 | converts an utterance to text via a third-party ASR API | **none** |
 | [`message/`](message/) | 10003 | persists chat messages and answers history and search | MySQL + Elasticsearch |
+| [`transmit/`](transmit/) | 10004 | authorizes a send, assembles the message, queues it | **none** |
 
-The three make an instructive set. `file` owns data and cannot be scaled by
+The set is an instructive one. `file` owns data and cannot be scaled by
 simply adding processes; `speech` owns nothing, yet cannot be scaled by adding
 processes either — because its ceiling is a quota that lives upstream; and
 `message` is the first with *two* entry points, two stores that must agree, and
-an upstream of its own, which is where ordering and failure classification stop
-being theoretical.
+a dependency of its own, which is where ordering and failure classification stop
+being theoretical; and `transmit` owns nothing at all, yet is the only service
+whose single RPC has a side effect — which turns out to decide almost everything
+about it.
 
 ---
 
@@ -196,6 +199,99 @@ replace it.
 
 ---
 
+## transmit — the synchronous half of sending
+
+One RPC. It takes "who, which session, what content" and answers "here is the
+finished message, and here is who should receive it", then publishes the message
+for `message` to persist. It does not deliver (the gateway holds the WebSocket
+connections), does not persist, and does not touch attachments.
+
+**It is the only service on the synchronous path with a side effect**, and
+almost everything below follows from that.
+
+**An idempotency key has to come from outside the retry boundary.** The RPC
+mints an id and publishes, so a lost response is the one case that cannot be
+made to disappear: the caller genuinely cannot tell "not done" from "done, but I
+did not hear back". The remedy is to make a repeat harmless, which requires the
+repeat to be *recognisable*. A key minted inside the handler cannot do that —
+brpc's channels retry by default (`max_retry=3`, and the retry list includes
+`ECONNRESET`, `EEOF` and `ELOGOFF`, precisely the "probably finished, answer
+lost" cases), so a retry re-enters the handler and mints a *different* id. The
+UNIQUE constraint on `message_id` that implements idempotency downstream would
+then never once be consulted. So the client supplies a stable `client_msg_id`
+and the id is **derived**: `sha256(session ‖ sender ‖ client_msg_id)`, truncated
+to 128 bits. A resend computes the same id, the existing constraint fires, and
+the storage service needed no change at all — no schema migration, no dedupe
+table. The authenticated sender is in the hash for safety rather than
+uniqueness: `client_msg_id` is attacker-controlled, and an id derived from it
+alone would let a client squat on any message id it liked.
+
+**One query, two answers.** A session's membership says both who may post and
+who should receive. The reference implementation runs exactly that query and
+uses only the delivery half, so any logged-in user who learns a
+`chat_session_id` can post into a group they do not belong to — persisted, and
+pushed to every real member.
+
+**"Cannot check" is not "not a member".** The reference member lookup catches its
+exception and returns an empty vector, indistinguishable from an empty session,
+and nothing downstream looks: a database blip becomes `success=true` with an
+empty delivery list. The sender is told the message went out, it is persisted,
+and no recipient is notified — at a 100% success rate with no error logged. Here
+the lookup is three-state, and the two failures reach the client with different
+wording because the correct client behaviour is opposite: a denial must not be
+retried, an outage must.
+
+**No call to the user service, deliberately.** The reference implementation
+fetches the sender's profile here and *fails the whole send* when that service
+is unreachable — a decorative dependency given a veto. But the fix is not to
+degrade it, it is to remove it: `message` persists only the `user_id` and its
+read path re-resolves profiles in a batch, so a name fetched here would be used
+for exactly one push and then discarded. Doing it in both places also produces
+two answers — rename yourself and the live push shows the old name while a
+refresh shows the new one. Enrichment belongs at one point, and the read path is
+the one that cannot be skipped. The service therefore has no callee at all, and
+the highest-QPS path in the system makes no cross-service call.
+
+**The clock is read on the first line of the handler**, before any I/O. Anything
+between "the request arrived" and "the clock was read" is variable delay that
+can invert two messages relative to their arrival order; the reference
+implementation reads it after a full round trip to the user service. Timestamps
+are milliseconds — seconds are too coarse for the one case users notice, their
+own consecutive messages a few hundred milliseconds apart. This does not make
+ordering *correct*: whether two messages sort correctly depends on their real
+interval against `max(resolution, clock skew)`, and going to milliseconds
+retires the first term while leaving the second. What the system does and does
+not guarantee is written down in `message.proto` rather than left to be
+inferred.
+
+**Being a producer reverses two things** relative to the consumer side. An
+unreachable broker is a hard startup gate here (a consumer with no broker simply
+has no work; a producer accepts messages, pushes them to whoever is online and
+stores none of them). And shutdown stops the RPC server *before* the queue
+client, not after, because every in-flight request still has a publish ahead of
+it.
+
+**Publishing happens on the event-loop thread, not in the handler.** AMQP-CPP is
+single-threaded by design: publishing writes frames into one shared output
+buffer while that same loop thread parses incoming frames on the same
+connection. brpc dispatches RPCs across several workers, so calling the channel
+straight from the handler produced an interleaved, malformed AMQP stream — the
+broker closed the channel and *every* subsequent publish returned false. Not a
+crash and not a corrupt message: a service that quietly stops producing after
+the first burst of concurrency, permanently. So `publish()` only enqueues and
+wakes the loop (`ev_async_send`, the one libev call that is thread-safe), and
+the channel is touched from exactly one thread. The queue is bounded, because an
+unbounded one turns a broker outage into an out-of-memory kill. The same header
+was safe for `message` only because a consumer's callbacks already run on the
+loop thread — the same wrapper, used from the other end, had a different
+threading contract.
+
+⚠️ `publish` returning true means the message was accepted for publishing and
+will be marked persistent — not that the broker has it. That last gap needs
+publisher confirms, which are not implemented.
+
+---
+
 ## Layout
 
 ```
@@ -207,7 +303,10 @@ common/etcd.hpp           Registry (provider side) and Discovery (caller side)
 common/channel.hpp        channel pool with round-robin client-side balancing
 common/mysql.hpp          connection factory, error classification, retry policy
 common/es.hpp             index creation, idempotent upsert, bounded search
-common/mq.hpp             AMQP consumer with ack / requeue / dead-letter
+common/mq.hpp             AMQP client: durable topology, persistent publishes,
+                          consumer with ack / requeue / dead-letter
+common/session_member_table.hpp  chat_session_member, read by two services
+common/message_limits.hpp        size limits the producer and consumer must share
 common/consume_result.hpp the three-state verdict, split out so policy code
                           needs no AMQP linkage
 common/breaker.hpp        circuit breaker with an injectable clock
@@ -273,7 +372,8 @@ Requires a reachable etcd (default `http://127.0.0.1:2379`).
 ```bash
 ./build/file_server    --listen_port=10002 --storage_path=./data/
 ./build/speech_server  --listen_port=10001 --secret_file=./secret.txt
-./build/message_server --flagfile=../message/message.conf
+./build/message_server  --flagfile=../message/message.conf
+./build/transmit_server --flagfile=../transmit/transmit.conf
 ```
 
 `secret.txt` holds three lines — app id, api key, secret key — and is
@@ -309,6 +409,7 @@ Three tiers per service, plus one manual smoke test.
 ./build/file_unit_test
 ./build/speech_unit_test
 ./build/message_unit_test
+./build/transmit_unit_test
 
 # tier 2 — real RPC, no service discovery (speech uses a fake upstream)
 ./build/file_direct_server &  ./build/file_direct_client
@@ -318,6 +419,11 @@ Three tiers per service, plus one manual smoke test.
 # MySQL / Elasticsearch / RabbitMQ, so a failure here is unambiguously this
 # service and not how it found its upstream.
 cd build && ./message_direct_test --flagfile=../message/test.conf
+# transmit tier 2 stands up its own CONSUMER on a private queue per case. The
+# service is a producer, so its entire output is a message handed to a broker --
+# asserting only "the RPC returned success" would leave the actual product
+# untested, and that is exactly the claim the reference implementation got wrong.
+cd build && ./transmit_direct_test --flagfile=../message/test.conf
 
 # tier 3 — service discovery + full matrix
 ./build/file_client --storage_path=./data/
@@ -330,6 +436,13 @@ cd build && ./message_direct_test --flagfile=../message/test.conf
 # real broker.
 cd build && ./message_server --flagfile=../message/message.conf &
 cd build && ./message_client --flagfile=../message/test.conf
+# transmit tier 3 needs BOTH servers, because it tests the seam between them:
+# transmit RPC -> RabbitMQ -> storage service -> readable via GetRecentMsg.
+# Neither service's own suite can cover that -- they have to agree on the
+# exchange, the routing key, the durability flags, the dead-letter arguments and
+# the envelope schema, most of which are fixed at declaration time.
+cd build && ./transmit_server --flagfile=../transmit/transmit.conf &
+cd build && ./transmit_client --flagfile=../message/test.conf
 ```
 
 **No automated test ever calls the paid upstream.** The speech suite runs

@@ -1,11 +1,13 @@
 #pragma once
-// Shared helpers: unique-id generation/validation, file read/write, mkdir -p.
+// Shared helpers: unique-id generation/validation, wall-clock reads, file
+// read/write, mkdir -p.
 #include <string>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <random>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <system_error>
 #include "logger.hpp"
@@ -48,6 +50,26 @@ inline std::string uuid() {
     }
     ss << '-' << std::setw(4) << counter.fetch_add(1);
     return ss.str();
+}
+
+// Wall-clock time in MILLISECONDS since the epoch -- the unit every timestamp
+// crossing a service boundary uses (see MessageInfo.timestamp in base.proto).
+//
+// Exists so the unit is decided in one place. `::time(nullptr)` and this
+// function differ by a factor of 1000, and a value in the wrong unit still
+// validates, still stores and still sorts -- it just sorts against everything
+// else incorrectly, silently, and only for the messages written by whichever
+// call site got it wrong.
+//
+// ⚠️ system_clock, not steady_clock: this is a value that must mean the same
+// thing on another machine and in a database row, so it has to be wall-clock
+// time. That also inherits wall-clock's problems -- it can jump backwards when
+// NTP corrects it, and it differs between instances. Ordering built on this is
+// approximate by construction; base.proto says how approximate.
+inline long long nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
 }
 
 // Validates that a file_id is one this service could have generated

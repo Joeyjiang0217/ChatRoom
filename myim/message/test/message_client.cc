@@ -43,6 +43,7 @@
 #include "message_table.hpp"
 #include "mq.hpp"
 #include "mysql.hpp"
+#include "utils.hpp"
 
 DEFINE_string(registry_host, "http://127.0.0.1:2379", "service registry address");
 DEFINE_string(base_service, "/service", "root directory for service registration");
@@ -60,7 +61,7 @@ DEFINE_string(mysql_db, "chat_im", "MySQL database");
 DEFINE_string(mq_host, "127.0.0.1:5672", "RabbitMQ host");
 DEFINE_string(mq_user, "guest", "RabbitMQ user");
 DEFINE_string(mq_pswd, "guest", "RabbitMQ password");
-DEFINE_string(mq_exchange, "chat_im_msg_exchange", "exchange the service is bound to");
+DEFINE_string(mq_exchange, "chat_im_msg_exchange_v2", "exchange the service is bound to");
 DEFINE_string(mq_binding_key, "chat_im_msg", "binding key");
 
 DEFINE_string(fake_user_bin, "./message_fake_user", "path to the user service stub binary");
@@ -212,7 +213,10 @@ MessageEnvelope makeText(const std::string &ssid, const std::string &uid,
     MessageInfo *m = env.mutable_message();
     m->set_message_id(mid);
     m->set_chat_session_id(ssid);
-    m->set_timestamp(static_cast<long long>(::time(nullptr)));
+    // nowMs(), not ::time(): MessageInfo.timestamp is milliseconds. A value in
+    // seconds would still validate, still store and still sort -- just wrongly
+    // against everything else.
+    m->set_timestamp(nowMs());
     m->mutable_sender()->set_user_id(uid);
     m->mutable_content()->mutable_text()->set_content(body);
     return env;

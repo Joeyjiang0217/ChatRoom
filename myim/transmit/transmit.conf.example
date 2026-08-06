@@ -1,0 +1,60 @@
+# Configuration template for the transmit service.
+#
+#     cp transmit.conf.example transmit.conf     # transmit.conf is gitignored
+#     ./transmit_server --flagfile=../transmit/transmit.conf
+#
+# Why a flagfile and not command-line flags: argv is world-readable through
+# `ps`, so a password passed that way is visible to every local user. Why not
+# defaults in the source: those end up in git history, where deleting them does
+# not remove them.
+
+# --- logging -------------------------------------------------------------------
+--run_mode=false
+--log_level=0
+
+# --- mysql ---------------------------------------------------------------------
+# Read-only. This service owns no table; it reads chat_session_member, which
+# belongs to the friend service and is created here in its absence.
+--mysql_host=127.0.0.1
+--mysql_port=3306
+--mysql_user=chat_im
+--mysql_pswd=CHANGE_ME
+--mysql_db=chat_im
+# utf8mb4, not "utf8": MySQL's utf8 is utf8mb3, three bytes per character, which
+# cannot hold an emoji. The failure is at the CONNECTION level (errno 1366), so
+# it happens even when the column itself is utf8mb4.
+--mysql_cset=utf8mb4
+--mysql_pool_count=4
+
+# --- message queue ---------------------------------------------------------------
+# ⚠️ Every name here MUST match message.conf exactly. Both services declare the
+# same topology, and durability and dead-letter arguments are fixed when an
+# entity is created -- a mismatch is PRECONDITION_FAILED at startup (which
+# aborts), not a silent divergence. The _v2 suffix marks the durable generation.
+--mq_host=127.0.0.1:5672
+--mq_user=guest
+--mq_pswd=guest
+--mq_exchange=chat_im_msg_exchange_v2
+--mq_queue=chat_im_msg_queue_v2
+--mq_binding_key=chat_im_msg
+--mq_dlx_exchange=chat_im_msg_dlx_v2
+--mq_dlq_queue=chat_im_msg_dlq_v2
+
+# --- rpc / registration ----------------------------------------------------------
+--listen_port=10004
+# Idle CONNECTION timeout, not a per-call deadline. brpc has no server-side call
+# timeout: only the caller knows how long it is prepared to wait.
+--idle_timeout=-1
+# ⚠️ brpc only ever RAISES this. bthread_setconcurrency never lowers concurrency,
+# so the process runs 9 workers (8 + BTHREAD_EPOLL_THREAD_NUM) regardless of a
+# smaller value here. Actually reducing it needs -bthread_concurrency, with a
+# hard floor of 4.
+--rpc_threads=4
+--access_host=127.0.0.1:10004
+--registry_host=http://127.0.0.1:2379
+--base_service=/service
+--instance_name=/transmit_service/instance-1
+
+# Pause between withdrawing from etcd and refusing requests, so watchers see the
+# instance leave while it is still serving normally.
+--shutdown_grace_ms=1000

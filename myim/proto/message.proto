@@ -57,6 +57,44 @@ option cc_generic_services = true;
 // because the client cannot tell that anything is missing.
 
 // ============================================================================
+//  Ordering: what is guaranteed, and what is not
+// ============================================================================
+//
+// Stated explicitly because an unstated ordering guarantee is one every caller
+// assumes to be stronger than it is.
+//
+// GUARANTEED
+//   · A single total order. Every reader sorts by the same server-assigned key,
+//     (create_time, message_id), read from the same table -- so all clients see
+//     the SAME sequence. This matters more than the sequence being right: two
+//     users comparing notes on a conversation never see contradictory orders,
+//     which is the failure that cannot be explained to a user. A stable order
+//     that is occasionally wrong beats a per-client order that is occasionally
+//     inconsistent.
+//   · Messages from the SAME sender, more than a few milliseconds apart, in the
+//     order they were sent. This is the case a user notices, because their own
+//     consecutive lines are semantically ordered.
+//
+// NOT GUARANTEED
+//   · The true send order of messages from DIFFERENT senders within the same few
+//     milliseconds. Nobody can perceive which of two near-simultaneous speakers
+//     was first, so this is accepted rather than solved.
+//   · Any order at all once instance clocks diverge by more than the interval
+//     between messages. Ordering rests on wall-clock timestamps taken on
+//     whichever stateless instance handled the request; NTP normally keeps that
+//     within milliseconds, and nothing here detects when it does not.
+//
+// Making per-session order actually total would mean a monotonic per-session
+// sequence number, which requires pinning a session to one allocator -- i.e.
+// partitioning by chat_session_id and giving up the stateless property. That
+// trade is deliberately NOT made here. Logical clocks (Lamport, vector) do not
+// help: instances exchange no messages, so there are no causal edges to order
+// by, and a vector clock answers "concurrent" for exactly the cases in question.
+// The causal edge users care about -- "I am replying to that" -- lives on the
+// client's screen, and the way to capture it is an explicit reply_to field, not
+// a clock protocol.
+
+// ============================================================================
 //  Recent messages -- opening a chat window, and scrolling up from there
 // ============================================================================
 message GetRecentMsgReq {
@@ -86,8 +124,8 @@ message GetHistoryMsgReq {
     string    request_id      = 1;
     string    user_id         = 2;
     string    chat_session_id = 3;
-    int64     start_time      = 4;  // inclusive, seconds since epoch
-    int64     over_time       = 5;  // inclusive, seconds since epoch
+    int64     start_time      = 4;  // inclusive, milliseconds since epoch
+    int64     over_time       = 5;  // inclusive, milliseconds since epoch
     int32     count           = 6;  // page size; clamped server side
     MsgCursor cursor          = 7;
 }

@@ -81,7 +81,7 @@ MessageEnvelope validEnvelope() {
     MessageInfo *m = env.mutable_message();
     m->set_message_id("m-1");
     m->set_chat_session_id("s-1");
-    m->set_timestamp(1700000000);
+    m->set_timestamp(1700000000000);  // ms since epoch, per MessageInfo.timestamp
     m->mutable_sender()->set_user_id("u-1");
     m->mutable_content()->mutable_text()->set_content("hello");
     return env;
@@ -171,6 +171,52 @@ TEST(Validate, AcceptsAttachmentMessagesCarryingOnlyAnId) {
     EXPECT_EQ(validateEnvelope(env, &why), ConsumeResult::Ok) << why;
 }
 
+TEST(Validate, RejectsAnOversizedTextBody) {
+    // Guards a SILENT LOSS, not a cosmetic limit. Without this check the body
+    // reaches MySQL, the insert fails with 1406 (data too long), that classifies
+    // as a permanent Reject, and the message is dead-lettered -- after the sender
+    // has already been told the send succeeded. The message is not rejected, it
+    // disappears.
+    std::string why;
+    MessageEnvelope over = validEnvelope();
+    over.mutable_message()->mutable_content()->mutable_text()
+        ->set_content(std::string(kMaxTextBytes + 1, 'x'));
+    EXPECT_EQ(validateEnvelope(over, &why), ConsumeResult::Reject);
+    EXPECT_FALSE(why.empty()) << "the dead-letter queue carries no reason of its own";
+
+    MessageEnvelope at_limit = validEnvelope();
+    at_limit.mutable_message()->mutable_content()->mutable_text()
+        ->set_content(std::string(kMaxTextBytes, 'x'));
+    EXPECT_EQ(validateEnvelope(at_limit, &why), ConsumeResult::Ok) << why;
+}
+
+TEST(Validate, RejectsAnOversizedFileIdButNotAnUnfamiliarlyShapedOne) {
+    // Same silent-loss failure as above: file_id is VARCHAR(64), and an
+    // oversized value only surfaces as a driver error naming a column.
+    std::string why;
+    for (int type = 0; type < 3; ++type) {
+        MessageEnvelope env = validEnvelope();
+        auto *c = env.mutable_message()->mutable_content();
+        const std::string too_long(kMaxIdLen + 1, 'a');
+        if (type == 0)      c->mutable_image()->set_file_id(too_long);
+        else if (type == 1) c->mutable_file()->set_file_id(too_long);
+        else                c->mutable_speech()->set_file_id(too_long);
+        EXPECT_EQ(validateEnvelope(env, &why), ConsumeResult::Reject)
+            << "oversized file_id must be caught for every attachment type";
+    }
+
+    // ★ The complement, and the point of the test's name: a file_id that does
+    // not look like one this project generates is still ACCEPTED. The id format
+    // belongs to the file service; encoding it here would mean a naming change
+    // over there silently starts rejecting valid ids in this process, at
+    // runtime, with an error pointing at the wrong service. This service asserts
+    // only what its own column can hold.
+    MessageEnvelope alien = validEnvelope();
+    alien.mutable_message()->mutable_content()->mutable_image()
+        ->set_file_id("S3://bucket/Object_Key.v2");
+    EXPECT_EQ(validateEnvelope(alien, &why), ConsumeResult::Ok) << why;
+}
+
 // ============================================================================
 //  Cursor ordering -- the same-second collision is the whole point
 // ============================================================================
@@ -190,32 +236,35 @@ TEST(Cursor, OrdersByTimeWhenTimesDiffer) {
     EXPECT_FALSE(isOlderThanCursor(1001, "m-00", c));
 }
 
-TEST(Cursor, BreaksTiesByMessageIdWithinTheSameSecond) {
-    // Timestamps are one-second resolution and an active group produces several
-    // messages per second. Ordering on time alone is therefore not a total
-    // order, and paging over it either skips or repeats every message sharing
-    // the cursor's second. This is the assertion guarding that.
+TEST(Cursor, BreaksTiesByMessageIdWhenTimestampsMatch) {
+    // create_time is not unique, so ordering on it alone is not a total order,
+    // and paging over a non-total order either skips or repeats every message
+    // sharing the cursor's timestamp. This is the assertion guarding that.
+    //
+    // Still required after timestamps moved to milliseconds: finer resolution
+    // makes ties rarer, not impossible, and a correctness bug that is merely
+    // rare passes every test run before appearing in the busiest conversations.
     const MsgCursor c = cursorAt(1000, "m-50");
-    EXPECT_TRUE(isOlderThanCursor(1000, "m-49", c));   // same second, smaller id
-    EXPECT_FALSE(isOlderThanCursor(1000, "m-51", c));  // same second, larger id
+    EXPECT_TRUE(isOlderThanCursor(1000, "m-49", c));   // same instant, smaller id
+    EXPECT_FALSE(isOlderThanCursor(1000, "m-51", c));  // same instant, larger id
     EXPECT_FALSE(isOlderThanCursor(1000, "m-50", c));  // the cursor row itself
 }
 
-TEST(Cursor, PagingSameSecondMessagesLosesNothing) {
-    // Five messages in one second, paged three at a time. A cursor on time
+TEST(Cursor, PagingMessagesSharingATimestampLosesNothing) {
+    // Five messages on one timestamp, paged three at a time. A cursor on time
     // alone would either drop m-1/m-2 or hand back m-3..m-5 twice.
     const std::vector<std::string> ids = {"m-1", "m-2", "m-3", "m-4", "m-5"};
-    const long long same_second = 1000;
+    const long long shared_ts = 1000;
 
     std::vector<std::string> page1;
     for (auto it = ids.rbegin(); it != ids.rend() && page1.size() < 3; ++it)
         page1.push_back(*it);
     ASSERT_EQ(page1, (std::vector<std::string>{"m-5", "m-4", "m-3"}));
 
-    const MsgCursor c = cursorAt(same_second, page1.back());
+    const MsgCursor c = cursorAt(shared_ts, page1.back());
     std::vector<std::string> page2;
     for (auto it = ids.rbegin(); it != ids.rend(); ++it)
-        if (isOlderThanCursor(same_second, *it, c)) page2.push_back(*it);
+        if (isOlderThanCursor(shared_ts, *it, c)) page2.push_back(*it);
 
     EXPECT_EQ(page2, (std::vector<std::string>{"m-2", "m-1"}));  // no gap, no repeat
 }

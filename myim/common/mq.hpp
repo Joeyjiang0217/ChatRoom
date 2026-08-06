@@ -11,8 +11,11 @@
 #include <amqpcpp.h>
 #include <amqpcpp/libev.h>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include "consume_result.hpp"
@@ -31,14 +34,34 @@ public:
 
     MQClient(const std::string &user, const std::string &passwd,
              const std::string &host) {
-        _loop = EV_DEFAULT;
+        // ⚠️ A PRIVATE loop, not EV_DEFAULT.
+        //
+        // EV_DEFAULT is a process-wide singleton. Since every client below
+        // starts its own thread running ev_run() on whatever loop it holds, two
+        // MQClient instances sharing the default loop means two threads calling
+        // ev_run() on the same loop -- which libev detects and aborts on:
+        //   "libev: ev_loop recursion during release detected"
+        //
+        // Nothing in the services needs two clients, which is why this went
+        // unnoticed; the transmit service's tests do, because each case stands
+        // up its own consumer on a private queue to read back what was
+        // published. A type that starts its own event loop has to own that loop.
+        _loop = ev_loop_new(EVFLAG_AUTO);
+        if (_loop == nullptr) {
+            LOG_FATAL("failed to create an event loop for the AMQP client");
+            abort();
+        }
 
-        // Started here, before the loop thread exists, rather than in the
-        // destructor. libev watchers must not be started concurrently with a
-        // running loop; ev_async_send is the only thread-safe libev call, and
-        // it requires the watcher to already be active.
+        // Both watchers are started here, before the loop thread exists, rather
+        // than on demand. libev watchers must not be started concurrently with a
+        // running loop; ev_async_send is the only thread-safe libev call, and it
+        // requires the watcher to already be active.
         ev_async_init(&_async_watcher, breakLoop);
         ev_async_start(_loop, &_async_watcher);
+
+        ev_async_init(&_publish_watcher, onPublishWakeup);
+        _publish_watcher.data = this;  // after init: how the callback finds us
+        ev_async_start(_loop, &_publish_watcher);
 
         const std::string url = "amqp://" + user + ":" + passwd + "@" + host + "/";
         AMQP::Address address(url);
@@ -49,7 +72,21 @@ public:
         _loop_thread = std::thread([this]() { ev_run(_loop, 0); });
     }
 
-    ~MQClient() { stop(); }
+    ~MQClient() {
+        stop();
+        // Order matters. The AMQP objects hold the loop, so they go first; the
+        // loop is only safe to destroy once nothing references it and no thread
+        // is running it (stop() has joined). Left to the implicit member
+        // destruction that runs AFTER this body, they would be torn down after
+        // the loop they point at.
+        _channel.reset();
+        _connection.reset();
+        _handler.reset();
+        if (_loop != nullptr) {
+            ev_loop_destroy(_loop);
+            _loop = nullptr;
+        }
+    }
 
     // Stops consuming and joins the event-loop thread. Idempotent.
     //
@@ -67,17 +104,50 @@ public:
     // loud instead.
     void stop() {
         if (_stopped.exchange(true)) return;
+
+        // Flush first. publish() already returned true for anything still
+        // queued, so breaking the loop now would drop messages the caller was
+        // told had been accepted -- precisely the silent loss the rest of this
+        // class exists to prevent.
+        //
+        // Bounded, because a dead broker must not turn shutdown into a hang: at
+        // that point the messages are unpublishable anyway, and saying so in the
+        // log beats blocking the process forever.
+        ev_async_send(_loop, &_publish_watcher);
+        for (int i = 0; i < 50; ++i) {
+            {
+                std::lock_guard<std::mutex> lock(_pending_mutex);
+                if (_pending.empty()) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        {
+            std::lock_guard<std::mutex> lock(_pending_mutex);
+            if (_pending.empty() == false) {
+                LOG_ERROR("{} accepted messages were never published", _pending.size());
+            }
+        }
+
         ev_async_send(_loop, &_async_watcher);  // the one thread-safe libev call
         if (_loop_thread.joinable()) _loop_thread.join();
     }
 
     // Declares exchange, queue, binding, and the dead-letter pair behind them.
     //
-    // The dead-letter arguments are set at DECLARATION time and cannot be
-    // changed afterwards: re-declaring an existing queue with different
-    // arguments fails with PRECONDITION_FAILED. Adding dead-lettering to a
-    // deployment that already has the queue therefore needs a new queue name,
-    // not an edited declaration.
+    // ★ Everything here is declared DURABLE, and publish() marks every message
+    // persistent. The two are useless apart: a durable queue holding transient
+    // messages comes back empty after a broker restart, and persistent messages
+    // in a transient queue die with the queue itself. Only both together mean
+    // "an accepted message survives the broker going down".
+    //
+    // ⚠️ Durability -- like the dead-letter arguments below -- is fixed at
+    // DECLARATION time and cannot be changed afterwards: re-declaring an
+    // existing entity with different properties fails with PRECONDITION_FAILED,
+    // and the error handlers here abort(), so a build that declares
+    // `durable` against entities a previous build created transient does not
+    // degrade -- it crash-loops on startup. Adding durability to a deployment
+    // therefore means NEW NAMES, which is why the defaults in message_server.cc
+    // carry a generation suffix rather than being edited in place.
     void declareComponents(const std::string &exchange,
                            const std::string &queue,
                            const std::string &routing_key,
@@ -86,12 +156,12 @@ public:
                            AMQP::ExchangeType type = AMQP::ExchangeType::direct) {
         // Dead-letter side first, so it exists before anything can be routed
         // to it.
-        _channel->declareExchange(dlx_exchange, type)
+        _channel->declareExchange(dlx_exchange, type, AMQP::durable)
             .onError([dlx_exchange](const char *m) {
                 LOG_FATAL("failed to declare dlx exchange {}: {}", dlx_exchange, m);
                 abort();
             });
-        _channel->declareQueue(dlq_queue)
+        _channel->declareQueue(dlq_queue, AMQP::durable)
             .onError([dlq_queue](const char *m) {
                 LOG_FATAL("failed to declare dead-letter queue {}: {}", dlq_queue, m);
                 abort();
@@ -105,7 +175,7 @@ public:
         // Main side. The broker moves a message here on its own whenever a
         // consumer rejects it without requeue (also on TTL expiry or queue
         // overflow) -- the application does not publish to it.
-        _channel->declareExchange(exchange, type)
+        _channel->declareExchange(exchange, type, AMQP::durable)
             .onError([exchange](const char *m) {
                 LOG_FATAL("failed to declare exchange {}: {}", exchange, m);
                 abort();
@@ -114,7 +184,7 @@ public:
         AMQP::Table args;
         args["x-dead-letter-exchange"]    = dlx_exchange;
         args["x-dead-letter-routing-key"] = kDeadRoutingKey;
-        _channel->declareQueue(queue, args)
+        _channel->declareQueue(queue, AMQP::durable, args)
             .onError([queue](const char *m) {
                 LOG_FATAL("failed to declare queue {}: {}", queue, m);
                 abort();
@@ -142,15 +212,50 @@ public:
         });
     }
 
-    // ⚠️ A true return means the message was handed to the local AMQP library,
-    // NOT that the broker received or persisted it. Confirming that needs
-    // publisher confirms, which are not enabled here.
+    // Queues a message for publishing. Safe to call from any thread.
+    //
+    // ★ The handoff is not an optimisation, it is a correctness requirement.
+    // AMQP-CPP is single-threaded by design: every operation on a channel has to
+    // happen on the thread running the event loop, because publishing writes
+    // AMQP frames into one shared output buffer while that same loop thread is
+    // parsing incoming frames on the same connection. Calling publish() straight
+    // from an RPC handler means N brpc workers interleaving frames -- the stream
+    // goes malformed, the broker closes the channel, `_state` leaves
+    // state_ready, and from then on EVERY publish returns false
+    // (channelimpl.h:268). Not a crash; just a service that silently stops
+    // producing.
+    //
+    // So the caller only enqueues and wakes the loop; the actual publish happens
+    // in drainPending() below, on the loop thread. ev_async_send is the one
+    // libev call documented as thread-safe, which is exactly what it is for.
+    //
+    // ⚠️ A true return means the message was ACCEPTED FOR PUBLISHING -- not that
+    // the broker has it, and now not even that the local library has serialised
+    // it yet. The previous `true` was already only "handed to the local
+    // library", so this is the same guarantee one step earlier. Confirming the
+    // broker actually took it needs publisher confirms, which are not enabled.
+    // A broken connection is reported on the NEXT call, via the flag below.
     bool publish(const std::string &exchange, const std::string &msg,
                  const std::string &routing_key) {
-        if (_channel->publish(exchange, routing_key, msg) == false) {
-            LOG_ERROR("failed to publish to exchange {}", exchange);
+        if (_publish_broken.load()) {
+            LOG_ERROR("refusing to publish to {}: the channel is no longer usable",
+                      exchange);
             return false;
         }
+        {
+            std::lock_guard<std::mutex> lock(_pending_mutex);
+            // Bounded on purpose. If the broker is unreachable the loop thread
+            // stops draining, and an unbounded queue would turn a broker outage
+            // into an out-of-memory kill -- trading a visible failure for an
+            // invisible one.
+            if (_pending.size() >= kMaxPending) {
+                LOG_ERROR("publish backlog is full ({} messages); dropping the publish "
+                          "to {} rather than growing without bound", kMaxPending, exchange);
+                return false;
+            }
+            _pending.push_back({exchange, routing_key, msg});
+        }
+        ev_async_send(_loop, &_publish_watcher);
         return true;
     }
 
@@ -215,12 +320,62 @@ private:
         ev_break(loop, EVBREAK_ALL);
     }
 
+    static void onPublishWakeup(struct ev_loop *, ev_async *w, int) {
+        static_cast<MQClient *>(w->data)->drainPending();
+    }
+
+    // Runs ONLY on the event-loop thread, which is the whole point: this is the
+    // single place that touches the channel for publishing.
+    void drainPending() {
+        std::deque<Pending> batch;
+        {
+            std::lock_guard<std::mutex> lock(_pending_mutex);
+            batch.swap(_pending);
+        }
+        for (const auto &p : batch) {
+            // setPersistent() is delivery_mode=2: the broker writes the message
+            // to disk before considering it queued. Without it a broker restart
+            // drops every message still in the queue even when the queue itself
+            // is durable -- the two settings are useless apart.
+            //
+            // ⚠️ AMQP::Envelope does NOT own its body, it keeps a bare pointer
+            // (envelope.h:50: "The data buffer ... must be valid during the
+            // lifetime of the Envelope object"). `p` outlives the envelope here;
+            // constructing one over a temporary would not be safe.
+            AMQP::Envelope envelope(p.body.data(), p.body.size());
+            envelope.setPersistent();
+            if (_channel->publish(p.exchange, p.routing_key, envelope) == false) {
+                // Latched rather than logged and forgotten. A channel that has
+                // left state_ready never recovers on its own, so every later
+                // publish would fail identically -- callers should be told on
+                // their own call instead of discovering it in the log.
+                LOG_ERROR("publish to exchange {} failed; marking the channel broken",
+                          p.exchange);
+                _publish_broken.store(true);
+            }
+        }
+    }
+
+    struct Pending {
+        std::string exchange;
+        std::string routing_key;
+        std::string body;
+    };
+
     static constexpr const char *kDeadRoutingKey = "dead";
     static constexpr const char *kConsumerTag    = "chat-im-consumer";
+    // Roughly a burst of a few seconds at this service's expected rate. Small
+    // enough that a stuck broker is noticed, large enough to absorb a blip.
+    static constexpr std::size_t kMaxPending = 10000;
 
     struct ev_async  _async_watcher;
+    struct ev_async  _publish_watcher;
     struct ev_loop  *_loop = nullptr;
     std::atomic<bool> _stopped{false};
+
+    std::mutex        _pending_mutex;
+    std::deque<Pending> _pending;
+    std::atomic<bool> _publish_broken{false};
 
     std::unique_ptr<AMQP::LibEvHandler>  _handler;
     std::unique_ptr<AMQP::TcpConnection> _connection;

@@ -17,7 +17,7 @@ set(PROTO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/proto)
 set(GEN_DIR   ${CMAKE_CURRENT_BINARY_DIR}/generated)
 file(MAKE_DIRECTORY ${GEN_DIR})
 
-set(PROTO_FILES base.proto file.proto speech.proto message.proto user.proto)
+set(PROTO_FILES base.proto file.proto speech.proto message.proto user.proto transmit.proto)
 
 set(PROTO_SRCS "")
 set(PROTO_HDRS "")
@@ -155,8 +155,12 @@ set(ES_LIBS    elasticlient cpr jsoncpp CURL::libcurl)
 set(MQ_LIBS    amqpcpp ev ssl crypto pthread)
 
 set(FILE_INC    ${CMAKE_CURRENT_SOURCE_DIR}/file/source)
-set(SPEECH_INC  ${CMAKE_CURRENT_SOURCE_DIR}/speech/source)
-set(MESSAGE_INC ${CMAKE_CURRENT_SOURCE_DIR}/message/source)
+set(SPEECH_INC   ${CMAKE_CURRENT_SOURCE_DIR}/speech/source)
+set(MESSAGE_INC  ${CMAKE_CURRENT_SOURCE_DIR}/message/source)
+set(TRANSMIT_INC ${CMAKE_CURRENT_SOURCE_DIR}/transmit/source)
+# SHA-256 for the derived message id. OpenSSL is already pulled in by brpc; named
+# explicitly here so the transmit targets do not depend on that being true.
+set(CRYPTO_LIBS crypto)
 
 # ============================================================================
 #  3. Targets. Every target is prefixed with its service name so services can
@@ -292,4 +296,42 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/message/test/message_client.cc)
     target_include_directories(message_client PRIVATE ${COMMON_INC} ${MESSAGE_INC})
     target_link_libraries(message_client PRIVATE myim_proto
         ${MYSQL_LIBS} ${ES_LIBS} ${MQ_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# --------------------------------------------------------- transmit service
+# Local unit tests: message-id derivation and request validation. No database,
+# no broker, no network -- the derivation rules are the part most worth
+# exhausting, and they are pure functions precisely so that this is possible.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transmit/test/unit_test.cc)
+    add_executable(transmit_unit_test transmit/test/unit_test.cc)
+    target_include_directories(transmit_unit_test PRIVATE ${COMMON_INC} ${TRANSMIT_INC})
+    target_link_libraries(transmit_unit_test PRIVATE myim_proto
+        ${MYSQL_LIBS} ${CRYPTO_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# Integration against real MySQL and RabbitMQ but WITHOUT etcd. This one has to
+# stand up its own CONSUMER: the service under test is a producer, so the only
+# way to assert what it actually published is to read it back off the queue.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transmit/test/direct_test.cc)
+    add_executable(transmit_direct_test transmit/test/direct_test.cc)
+    target_include_directories(transmit_direct_test PRIVATE ${COMMON_INC} ${TRANSMIT_INC})
+    target_link_libraries(transmit_direct_test PRIVATE myim_proto
+        ${MYSQL_LIBS} ${MQ_LIBS} ${BRPC_LIBS} ${CRYPTO_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# Production server: builder pattern + etcd registration + gflags config.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transmit/source/transmit_server.cc)
+    add_executable(transmit_server transmit/source/transmit_server.cc)
+    target_include_directories(transmit_server PRIVATE ${COMMON_INC} ${TRANSMIT_INC})
+    target_link_libraries(transmit_server PRIVATE myim_proto
+        ${MYSQL_LIBS} ${MQ_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${CRYPTO_LIBS} ${LOG_LIBS})
+endif()
+
+# Integration test client: service discovery + full gtest matrix. Contains no ip
+# address at all -- finding the service through etcd is part of what it tests.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transmit/test/transmit_client.cc)
+    add_executable(transmit_client transmit/test/transmit_client.cc)
+    target_include_directories(transmit_client PRIVATE ${COMMON_INC} ${TRANSMIT_INC})
+    target_link_libraries(transmit_client PRIVATE myim_proto
+        ${MYSQL_LIBS} ${MQ_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${CRYPTO_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
 endif()
