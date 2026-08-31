@@ -1,0 +1,84 @@
+# Configuration template for the user service.
+#
+#     cp user.conf.example user.conf      # user.conf is gitignored
+#     ./user_server --flagfile=../user/user.conf
+#
+# Why a flagfile and not command-line flags: argv is world-readable through
+# `ps`, so a password or an access key passed that way is visible to every local
+# user. Why not defaults in the source: those end up in git history, where
+# deleting them does not remove them.
+
+# --- logging -------------------------------------------------------------------
+--run_mode=false
+--log_level=0
+
+# --- mysql ---------------------------------------------------------------------
+--mysql_host=127.0.0.1
+--mysql_port=3306
+--mysql_user=chat_im
+--mysql_pswd=CHANGE_ME
+--mysql_db=chat_im
+# utf8mb4, not "utf8": MySQL's utf8 is utf8mb3, three bytes per character, which
+# cannot hold an emoji. Nicknames and signatures are exactly where users put
+# them. The failure is at the CONNECTION level (errno 1366), so it happens even
+# when the column itself is utf8mb4.
+--mysql_cset=utf8mb4
+--mysql_pool_count=4
+
+# --- redis ---------------------------------------------------------------------
+# Holds sessions and the SMS rate-limit counters.
+--redis_host=127.0.0.1
+--redis_port=6379
+--redis_db=0
+--redis_pswd=
+# ⚠️ Both timeouts must be non-zero. redis-plus-plus defaults them to "wait
+# forever", and a session lookup sits on the path of every single request: one
+# unreachable-but-not-refusing Redis would park every RPC worker permanently.
+--redis_connect_timeout_ms=300
+--redis_socket_timeout_ms=300
+# At least one connection per RPC worker. brpc only ever raises its worker
+# count, so the real number is nine or more regardless of --rpc_threads.
+--redis_pool_size=12
+# How long a login lasts. Sessions expire on their own; nothing else deletes
+# them, and nothing outside this service is allowed to.
+--session_ttl_seconds=604800
+
+# --- sms provider ----------------------------------------------------------------
+# Alibaba Cloud number-verification service (dypnsapi). The PROVIDER generates,
+# stores, expires and checks the code -- this service never holds one, so there
+# is no local code that can be read, replayed, or matched against the wrong
+# phone number.
+#
+# ⚠️ Use a RAM sub-account key scoped to this one service, not a primary account
+# key. A leaked primary key is the whole account.
+--sms_access_key_id=CHANGE_ME
+--sms_access_key_secret=CHANGE_ME
+--sms_sign_name=CHANGE_ME
+--sms_template_code=CHANGE_ME
+--sms_endpoint=dypnsapi.aliyuncs.com
+--sms_timeout_ms=5000
+# Cap on codes requested for one phone number per window. The provider throttles
+# too, but by then the message is already paid for; refusing here costs nothing.
+--sms_max_per_phone=5
+--sms_window_seconds=3600
+# Used only by sms_manual_check, never by the service.
+--sms_manual_test_phone=CHANGE_ME
+
+# --- rpc / registration ----------------------------------------------------------
+--listen_port=10005
+# Idle CONNECTION timeout, not a per-call deadline. brpc has no server-side call
+# timeout: only the caller knows how long it is prepared to wait.
+--idle_timeout=-1
+--rpc_threads=4
+--access_host=127.0.0.1:10005
+--registry_host=http://127.0.0.1:2379
+--base_service=/service
+--instance_name=/user_service/instance-1
+
+# --- elasticsearch ---------------------------------------------------------------
+--es_host=http://127.0.0.1:9200/
+--es_index=chat_im_user
+
+# Pause between withdrawing from etcd and refusing requests, so watchers see the
+# instance leave while it is still serving normally.
+--shutdown_grace_ms=1000

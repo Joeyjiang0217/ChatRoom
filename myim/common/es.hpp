@@ -262,6 +262,38 @@ public:
         return *this;
     }
 
+    // Alternatives: a hit needs to satisfy at least one of them.
+    //
+    // ⚠️ `should` alone does NOT filter when a `must` or `filter` clause is also
+    // present -- Elasticsearch then treats should clauses as scoring hints and
+    // returns documents matching none of them. search() therefore emits
+    // minimum_should_match=1 whenever any should clause was added, which is the
+    // only way this builder can mean what its name says.
+    ESSearch &appendShouldMatch(const std::string &key, const std::string &val) {
+        Json::Value field, match;
+        field[key] = val;
+        match["match"] = field;
+        _should.append(match);
+        return *this;
+    }
+
+    ESSearch &appendShouldTerm(const std::string &key, const std::string &val) {
+        Json::Value field, term;
+        field[key] = val;
+        term["term"] = field;
+        _should.append(term);
+        return *this;
+    }
+
+    // Exclusion. Used to keep the searcher out of their own results.
+    ESSearch &appendMustNotTerm(const std::string &key, const std::string &val) {
+        Json::Value field, term;
+        field[key] = val;
+        term["term"] = field;
+        _must_not.append(term);
+        return *this;
+    }
+
     // Sort newest-first. Chat search wants time order, not relevance order:
     // "what did we say about X" is nearly always answered by the most recent
     // mention, and an unsorted result set is not paginable at all.
@@ -277,7 +309,14 @@ public:
         ESSearchResult out;
 
         Json::Value cond;
-        if (_must.empty() == false) cond["must"] = _must;
+        if (_must.empty() == false)     cond["must"] = _must;
+        if (_must_not.empty() == false) cond["must_not"] = _must_not;
+        if (_should.empty() == false) {
+            cond["should"] = _should;
+            // Without this, should clauses only influence ranking and every
+            // document in the index comes back.
+            cond["minimum_should_match"] = 1;
+        }
         Json::Value query;
         query["bool"] = cond;
 
@@ -323,6 +362,8 @@ private:
     std::string _type;
     int         _size;
     Json::Value _must;
+    Json::Value _must_not;
+    Json::Value _should;
     Json::Value _sort;
     std::shared_ptr<elasticlient::Client> _client;
 };

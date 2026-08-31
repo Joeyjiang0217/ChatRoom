@@ -11,6 +11,7 @@ discovery — no caller anywhere contains a hardcoded address.
 | [`speech/`](speech/) | 10001 | converts an utterance to text via a third-party ASR API | **none** |
 | [`message/`](message/) | 10003 | persists chat messages and answers history and search | MySQL + Elasticsearch |
 | [`transmit/`](transmit/) | 10004 | authorizes a send, assembles the message, queues it | **none** |
+| [`user/`](user/) | 10005 | identity, authentication, profile and user search | MySQL + Redis + Elasticsearch |
 
 The set is an instructive one. `file` owns data and cannot be scaled by
 simply adding processes; `speech` owns nothing, yet cannot be scaled by adding
@@ -19,7 +20,9 @@ processes either — because its ceiling is a quota that lives upstream; and
 a dependency of its own, which is where ordering and failure classification stop
 being theoretical; and `transmit` owns nothing at all, yet is the only service
 whose single RPC has a side effect — which turns out to decide almost everything
-about it.
+about it; and `user` is the only service that holds identity, which makes it the
+one dependency every other service has and the only one where a bug is a
+security bug rather than a correctness bug.
 
 ---
 
@@ -292,11 +295,94 @@ publisher confirms, which are not implemented.
 
 ---
 
+## user — identity, authentication and profile
+
+The only holder of identity in the system. Every other service stores a
+`user_id` as a foreign key and no profile data of its own, so this is the single
+row that changes when someone renames themselves — and the single service whose
+availability every authenticated request depends on.
+
+Three stores, each for a different reason. **MySQL** holds the authoritative
+account. **Redis** holds sessions and the SMS rate-limit counters, because both
+are short-lived and neither belongs in a durable store. **Elasticsearch** holds a
+derived, searchable copy of the public fields, because a fuzzy nickname search
+against a relational column is a table scan.
+
+**Fourteen RPCs, and none of them takes a `user_id` from the caller.** Every
+authenticated call carries a `session_id`, and the service resolves it to a user
+itself. Accepting a caller-supplied id is not a shortcut, it is the absence of
+authentication: it would let anyone able to reach the port rewrite any profile.
+Authorization — *may this user do X* — is deliberately elsewhere, in the gateway
+and each business service, because permission rules are a property of the
+business and not of identity.
+
+`AuthenticateSession` exists so the gateway never reads this service's Redis
+directly. Session storage is an implementation detail; the moment a second
+service reads those keys it stops being one.
+
+**Passwords** are stored as PBKDF2-HMAC-SHA256 over a random salt, in a
+self-describing form (`pbkdf2-sha256$iterations$salt$digest`) so the cost can be
+raised later without a schema change or a flag day. Verification is constant
+time, and a row with no stored hash — every phone-registered account — has no
+password that can match, rather than one that matches the empty string.
+
+**Session ids** come from `RAND_bytes`, not from the project's `uuid()`. That
+function is right for naming a message or a file, where the only requirement is
+that two ids differ; it is built from `mt19937` plus a process counter, and both
+halves are disqualifying for something a client presents as proof.
+
+**Phone verification is delegated to the provider.** The Alibaba Cloud
+number-verification API generates the code, binds it to the number, expires it
+and checks it; this service never sees or stores one. That removes a class of
+bug rather than avoiding it — with no local `code_id` there is nothing to
+mismatch against a phone number. A Redis counter caps requests per number before
+the provider is called, because the provider's own throttle only engages after
+the message has been sent and paid for.
+
+⚠️ **The vendor C++ SDK is not used, and cannot be.**
+`libalibabacloud-sdk-core.so` declares `DT_NEEDED libjsoncpp.so.19` (1.8.4) yet
+references `Json::Value::operator=(Json::Value&&)`, a symbol only
+`libjsoncpp.so.25` (1.9.5) exports — it was built against one jsoncpp and linked
+against another. `libelasticlient.so` needs 1.8.4, so linking both into this
+service fails outright, and forcing 1.9.5 loads two ABI-incompatible definitions
+of the same type into one process. The SDK contributed request signing and an
+HTTP call; libcurl and OpenSSL, both already linked, do the same in about sixty
+lines and one fewer dependency.
+
+**MySQL is the truth and Elasticsearch is derived**, so their failures are not
+handled alike. A MySQL failure fails the RPC — the change did not happen. An
+Elasticsearch failure does not — the change *did* happen, so the row is
+committed, the caller is told so, and the user id goes into
+`user_index_backlog` for a repair loop to drain. Failing the call instead leaves
+an account that exists, is loginable, is unsearchable forever, and answers
+"username already taken" to every retry.
+
+**Startup gates are graded by what the dependency costs.** MySQL unreachable →
+refuse to start; it holds the only copy of every account. Redis unreachable →
+refuse to start; twelve of fourteen RPCs need a session and sessions fail
+closed, so the instance would register itself as healthy and reject everything.
+Elasticsearch unreachable → start anyway with indexing paused and a repair loop
+retrying, because search degrading is not the same as the service being wrong —
+and writing regardless would be worse than not writing, since the first document
+auto-creates the index with a guessed mapping that cannot be altered afterwards.
+
+**A new login evicts the previous session** rather than refusing, which is both
+what users of single-session chat apps expect and the only version of the rule
+that cannot wedge. The eviction is a Lua script, so two simultaneous logins
+cannot both observe "nobody is logged in" and both mint a session.
+
+⚠️ `username` is a credential and is deliberately absent from the search index.
+Phone numbers are indexed — so that someone who knows a number can find its
+owner — but never returned in search results, because a phone number is itself a
+login credential here.
+
+---
+
 ## Layout
 
 ```
 proto/                    service contracts
-odb/                      ODB-mapped persistent objects (message, membership, backlog)
+odb/                      ODB-mapped persistent objects (message, membership, backlog, user)
 common/utils.hpp          id generation and validation, binary-safe file I/O
 common/logger.hpp         spdlog wrapper with file:line macros
 common/etcd.hpp           Registry (provider side) and Discovery (caller side)
@@ -400,6 +486,28 @@ Multiple instances register independently and callers balance across them:
 throttle is **per process**, so N instances multiply the effective upstream
 concurrency by N; divide `--max_inflight` and `--max_qps` accordingly.
 
+## Schema
+
+ODB generates the DDL next to the code it generates, one file per persistent
+object. It is applied by hand rather than by the service at startup: a process
+that creates its own tables is a process that can create the *wrong* tables on a
+version mismatch, silently, on whichever instance restarts first.
+
+```
+mysql -u chat_im -p chat_im < build/generated/message.sql
+mysql -u chat_im -p chat_im < build/generated/chat_session_member.sql
+mysql -u chat_im -p chat_im < build/generated/index_backlog.sql
+mysql -u chat_im -p chat_im < build/generated/user.sql
+mysql -u chat_im -p chat_im < build/generated/user_index_backlog.sql
+```
+
+⚠️ Each file begins with `DROP TABLE IF EXISTS`, so this creates a schema, it
+does not migrate one. Every service probes its tables at startup and refuses to
+run if they are missing, which turns "the schema was never applied" into a
+failure at boot rather than an error on the first request that needed it.
+
+---
+
 ## Test
 
 Three tiers per service, plus one manual smoke test.
@@ -425,6 +533,11 @@ cd build && ./message_direct_test --flagfile=../message/test.conf
 # untested, and that is exactly the claim the reference implementation got wrong.
 cd build && ./transmit_direct_test --flagfile=../message/test.conf
 
+# user tier 2 drives the service in-process against real MySQL, Redis and
+# Elasticsearch, and re-reads its own log file afterwards to assert no
+# clear-text password was ever written to it.
+cd build && ./user_direct_test --flagfile=../message/test.conf
+
 # tier 3 — service discovery + full matrix
 ./build/file_client --storage_path=./data/
 ./build/speech_direct_server --with_etcd --listen_port=10001 \
@@ -443,6 +556,28 @@ cd build && ./message_client --flagfile=../message/test.conf
 # the envelope schema, most of which are fixed at declaration time.
 cd build && ./transmit_server --flagfile=../transmit/transmit.conf &
 cd build && ./transmit_client --flagfile=../message/test.conf
+
+# user tier 3 needs the server running. The client contains no address at all
+# and forks second, disposable instances of its own -- one to assert that
+# requests are actually spread over the registered instances, one to measure how
+# fast a stopping instance is withdrawn from the registry.
+cd build && ./user_server --flagfile=../user/user.conf &
+cd build && ./user_client
+
+# Contract handover. The message service was built and tested against a STUB of
+# GetMultiUserInfo long before the user service existed; this is the check that
+# the real one satisfies the same contract, with no change on the message side.
+# Needs both servers running and the message suite's stub absent -- it asserts
+# the sender profile carries the real account's nickname, which a stub cannot
+# produce.
+cd build && ./user_server --flagfile=../user/user.conf &
+cd build && ./message_server --flagfile=../message/message.conf &
+cd build && ./handover_check --flagfile=../message/test.conf
+
+# The real SMS provider is never touched by any automated test. This one sends a
+# real message and needs a person holding the phone:
+cd build && ./sms_manual_check --flagfile=../user/user.conf
+cd build && ./sms_manual_check --flagfile=../user/user.conf --code=<received>
 ```
 
 **No automated test ever calls the paid upstream.** The speech suite runs

@@ -126,6 +126,13 @@ inline DbResult classifyMysqlError(unsigned int err) {
 // database_exception because message_id is a SECONDARY unique index rather than
 // the object id (odb::object_already_persistent covers only the object id).
 inline DbResult classifyDbException(const std::exception &e) {
+    // An optimistic-concurrency conflict: someone else updated the row between
+    // this caller loading it and writing it back. Retrying against freshly
+    // loaded state is exactly the right response, but ODB does NOT derive this
+    // from odb::recoverable, so without this line it falls through to Reject
+    // and is treated as a permanent data error.
+    if (dynamic_cast<const odb::object_changed *>(&e) != nullptr)
+        return DbResult::Retry;
     if (dynamic_cast<const odb::recoverable *>(&e) != nullptr)
         return DbResult::Retry;
     if (auto *me = dynamic_cast<const odb::mysql::database_exception *>(&e))

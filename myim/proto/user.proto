@@ -4,29 +4,186 @@ import "base.proto";
 
 option cc_generic_services = true;
 
-// PARTIAL contract for the user service.
+// Contract for the user service: the only holder of identity in this system.
+// Every other service carries a user_id as a foreign key and no profile data of
+// its own, so this is the single place a nickname or an avatar can change.
 //
-// ⚠️ The user service is NOT implemented in this repository. This file declares
-// only the single RPC that the message service consumes, so that the message
-// service can be built and tested against a CONTRACT STUB (see
-// message/test/fake_user_server.cc) instead of waiting on a dependency.
+// ── Conventions ────────────────────────────────────────────────────────────
 //
-// A stub rather than the real thing is not a shortcut here, it is the point:
-//   - the message service talks to its upstream purely through this contract
-//     plus etcd discovery, so when the real service lands, nothing on this side
-//     changes -- which is itself a check that the boundary is drawn correctly;
-//   - a stub can be scripted to fail on demand, which is how the degradation
-//     and circuit-breaker paths get tested at all. Making a real service fail
-//     on cue is much harder.
+// `request_id` on every message: it is the only thing that ties a client
+// complaint to a line in this service's log and to the storage-layer log lines
+// underneath it.
 //
-// The real service will add registration, login, SMS verification, session
-// handling, avatars and user search. None of those are declared here, because
-// the message service does not use them and a contract should not advertise
-// capabilities its consumer never exercises.
+// Failures are reported as `success=false` + `errmsg`, not as a controller
+// error. A controller error is a TRANSPORT failure, and brpc retries several of
+// those by default on other nodes -- for "wrong password" or "nickname taken"
+// that is pure amplification against a shared database. See notes/5-brpc.md.
+//
+// ── Session handling ───────────────────────────────────────────────────────
+//
+// Every authenticated call carries `session_id` and NO user_id. The service
+// resolves the session to a user itself and acts on that user only.
+//
+// The reference implementation declares a session_id on five of these requests
+// and reads it in none of them; it trusts a caller-supplied user_id instead. As
+// a result anyone able to reach the port can rewrite any user's profile or read
+// any user's phone number. Accepting an id from the caller is not a shortcut
+// here, it is the absence of authentication -- so the field simply does not
+// exist in this contract, and cannot be added back by accident.
+//
+// Authorization ("may this user do X") is deliberately NOT here: it belongs to
+// the gateway and to each business service, because permission rules are a
+// property of the business, not of identity. Keeping them out means adding a
+// new feature never requires touching this service.
 
 // ============================================================================
-//  Batch profile lookup
+//  Authentication -- password
 // ============================================================================
+
+// `username` is the login identifier; `nickname` is the display name. The
+// reference implementation uses the nickname for both, which cannot hold: the
+// nickname is unique because it is a credential, and mutable because it is a
+// display name, so renaming yourself takes your login away and hands it to
+// whoever claims it next. Splitting them makes `nickname` freely mutable and
+// non-unique, and leaves `username` immutable.
+message UserRegisterReq {
+    string request_id = 1;
+    string username   = 2;
+    string password   = 3;  // clear text on the wire, hashed before storage
+    string nickname   = 4;  // optional; defaults to the username when empty
+}
+message UserRegisterRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    string user_id    = 4;  // server-generated, stable, never reused
+}
+
+message UserLoginReq {
+    string request_id = 1;
+    string username   = 2;
+    string password   = 3;
+}
+message UserLoginRsp {
+    string request_id       = 1;
+    bool   success          = 2;
+    string errmsg           = 3;
+    // A successful login always issues a session and invalidates the previous
+    // one for this account. It never fails with "already logged in elsewhere":
+    // that answer requires a durable "is online" flag, and the reference's flag
+    // has no expiry and is cleared only by a websocket close handler in another
+    // service -- so one gateway crash locks a user out permanently.
+    string login_session_id = 4;
+}
+
+// ============================================================================
+//  Authentication -- phone
+// ============================================================================
+
+// There is no verify_code_id anywhere in this contract.
+//
+// The code is generated, stored, expired and checked by the SMS provider's
+// number-verification product; this service never sees or keeps it. That
+// removes a whole class of bug the reference has: it stores code_id -> code in
+// Redis WITHOUT the phone number, so a code obtained for your own phone
+// validates a login for anyone else's.
+//
+// Here the provider binds code to phone, and the pair is checked together.
+message PhoneVerifyCodeReq {
+    string request_id = 1;
+    string phone      = 2;
+}
+message PhoneVerifyCodeRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+}
+
+message PhoneRegisterReq {
+    string request_id  = 1;
+    string phone       = 2;
+    string verify_code = 3;
+}
+message PhoneRegisterRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    string user_id    = 4;
+}
+
+message PhoneLoginReq {
+    string request_id  = 1;
+    string phone       = 2;
+    string verify_code = 3;
+}
+message PhoneLoginRsp {
+    string request_id       = 1;
+    bool   success          = 2;
+    string errmsg           = 3;
+    string login_session_id = 4;
+}
+
+// ============================================================================
+//  Session lifecycle
+// ============================================================================
+
+// The reference has no logout at all. Combined with a login flag that never
+// expires, that is what makes its lockout permanent rather than temporary.
+message LogoutReq {
+    string request_id = 1;
+    string session_id = 2;
+}
+message LogoutRsp {
+    string request_id = 1;
+    bool   success    = 2;  // idempotent: logging out an unknown session succeeds
+    string errmsg     = 3;
+}
+
+// Hot path. The gateway calls this on every single request, so it is by far the
+// highest-volume RPC here and it returns the minimum needed to authenticate --
+// no profile, no database read.
+//
+// It exists so the gateway never reaches into this service's Redis directly,
+// which is what the reference does. Session storage is an implementation
+// detail; the moment another service reads those keys, it cannot be changed.
+message AuthenticateSessionReq {
+    string request_id = 1;
+    string session_id = 2;
+}
+message AuthenticateSessionRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    string user_id    = 4;
+}
+
+// ============================================================================
+//  Profile reads
+// ============================================================================
+
+message GetUserInfoReq {
+    string request_id = 1;
+    string session_id = 2;  // identifies the caller; there is no user_id field
+}
+message GetUserInfoRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    UserInfo user_info  = 4;
+}
+
+// ============================================================================
+//  Batch profile lookup  -- ★ FROZEN
+// ============================================================================
+// Field numbers, names and semantics below are unchanged from the partial
+// contract published before this service existed, and the message service has
+// been built and tested against them since. This block is the reason the rest
+// of this file could be written freely: everything else here is new surface,
+// this one is a promise already made.
+//
+// Internal interface: it takes user ids rather than a session because its
+// caller is another service assembling a page of messages, not an end user.
+//
 // Only a batch form is declared -- deliberately, there is no single-user
 // variant. Every caller in the message service starts from a SET of sender ids
 // collected across a page of messages, so exposing a single-id RPC would only
@@ -49,6 +206,121 @@ message GetMultiUserInfoRsp {
     map<string, UserInfo> users_info = 4;
 }
 
+// ============================================================================
+//  Search
+// ============================================================================
+
+// Search lives here, with the service that owns the index.
+//
+// In the reference the user service writes the Elasticsearch index and the
+// friend service queries it directly, so one index has two owners and its
+// mapping cannot be changed without a coordinated deploy. It also leaves the
+// index write-only from the owner's point of view, which means nothing the
+// owner tests ever proves the mapping is right -- and an Elasticsearch mapping
+// cannot be altered after creation.
+//
+// `username` is intentionally NOT searchable: it is a credential, and an
+// enumerable list of login names is a gift to credential stuffing.
+message UserSearchReq {
+    string request_id = 1;
+    string session_id = 2;  // results always exclude the caller
+    string keyword    = 3;
+    // Callers must ask for a bound. Elasticsearch silently applies a default of
+    // 10 when size is omitted -- no error, no warning, just a truncated answer
+    // that looks complete.
+    int32  size       = 4;
+}
+message UserSearchRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    repeated UserInfo user_info = 4;
+}
+
+// ============================================================================
+//  Profile writes
+// ============================================================================
+
+// Takes a file id, not image bytes.
+//
+// The client uploads to the file service first and reports the resulting id
+// here, matching the rule already fixed in base.proto: binary never travels
+// through the business path, only ids do. The reference accepts the bytes and
+// forwards them to the file service itself, which buys a hard dependency on
+// that service, an unbounded request size, an orphaned upload whenever the
+// database write that follows fails, and a worker thread blocked on a
+// downstream call for the whole upload.
+message SetUserAvatarReq {
+    string request_id = 1;
+    string session_id = 2;
+    string avatar_id  = 3;
+}
+message SetUserAvatarRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+}
+
+message SetUserNicknameReq {
+    string request_id = 1;
+    string session_id = 2;
+    string nickname   = 3;
+}
+message SetUserNicknameRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+}
+
+message SetUserDescriptionReq {
+    string request_id  = 1;
+    string session_id  = 2;
+    string description = 3;
+}
+message SetUserDescriptionRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+}
+
+// Re-binding a phone number requires proving control of the NEW number, so it
+// carries a verification code like registration does. The reference validates
+// the code but never checks the number's format and never checks whether it is
+// already bound to someone else.
+message SetUserPhoneNumberReq {
+    string request_id  = 1;
+    string session_id  = 2;
+    string phone       = 3;
+    string verify_code = 4;
+}
+message SetUserPhoneNumberRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+}
+
 service UserService {
-    rpc GetMultiUserInfo(GetMultiUserInfoReq) returns (GetMultiUserInfoRsp);
+    // password auth
+    rpc UserRegister(UserRegisterReq) returns (UserRegisterRsp);
+    rpc UserLogin(UserLoginReq) returns (UserLoginRsp);
+
+    // phone auth
+    rpc GetPhoneVerifyCode(PhoneVerifyCodeReq) returns (PhoneVerifyCodeRsp);
+    rpc PhoneRegister(PhoneRegisterReq) returns (PhoneRegisterRsp);
+    rpc PhoneLogin(PhoneLoginReq) returns (PhoneLoginRsp);
+
+    // session lifecycle
+    rpc Logout(LogoutReq) returns (LogoutRsp);
+    rpc AuthenticateSession(AuthenticateSessionReq) returns (AuthenticateSessionRsp);
+
+    // reads
+    rpc GetUserInfo(GetUserInfoReq) returns (GetUserInfoRsp);
+    rpc GetMultiUserInfo(GetMultiUserInfoReq) returns (GetMultiUserInfoRsp);  // ★ frozen
+    rpc UserSearch(UserSearchReq) returns (UserSearchRsp);
+
+    // writes
+    rpc SetUserAvatar(SetUserAvatarReq) returns (SetUserAvatarRsp);
+    rpc SetUserNickname(SetUserNicknameReq) returns (SetUserNicknameRsp);
+    rpc SetUserDescription(SetUserDescriptionReq) returns (SetUserDescriptionRsp);
+    rpc SetUserPhoneNumber(SetUserPhoneNumberReq) returns (SetUserPhoneNumberRsp);
 }

@@ -64,7 +64,7 @@ target_link_libraries(myim_proto PUBLIC protobuf)
 find_program(ODB_EXE odb REQUIRED)
 
 set(ODB_DIR   ${CMAKE_CURRENT_SOURCE_DIR}/odb)
-set(ODB_FILES message.hxx chat_session_member.hxx index_backlog.hxx)
+set(ODB_FILES message.hxx chat_session_member.hxx index_backlog.hxx user.hxx user_index_backlog.hxx)
 
 set(ODB_SRCS "")
 set(ODB_OUTS "")
@@ -154,10 +154,31 @@ set(MYSQL_LIBS myim_odb odb odb-mysql mysqlclient)
 set(ES_LIBS    elasticlient cpr jsoncpp CURL::libcurl)
 set(MQ_LIBS    amqpcpp ev ssl crypto pthread)
 
+# The user service is the first one to need Redis (sessions and SMS rate
+# limiting). redis-plus-plus is installed twice on this machine -- the distro
+# package under /usr/lib/x86_64-linux-gnu and a source build under /usr/local
+# -- with byte-different libraries but identical headers. Both the compiler and
+# ldconfig prefer /usr/local, so headers and library agree; plain `redis++` is
+# therefore safe here, unlike the jsoncpp case above where the two installs
+# disagree on ABI.
+set(REDIS_LIBS redis++ hiredis)
+
+# ⚠️ There is deliberately NO Aliyun SDK entry here. libalibabacloud-sdk-core.so
+# declares DT_NEEDED libjsoncpp.so.19 (1.8.4) yet references
+# Json::Value::operator=(Json::Value&&), a symbol only libjsoncpp.so.25 (1.9.5)
+# exports -- the vendor library is built against one jsoncpp and linked against
+# another. Since libelasticlient.so needs 1.8.4, linking both into user_server
+# fails outright, and forcing 1.9.5 loads two ABI-incompatible copies of
+# Json::Value into one process (ld says "may conflict"; see the jsoncpp note
+# above for why that is not survivable). The SMS client therefore speaks to
+# Aliyun over plain HTTPS with libcurl and signs requests with OpenSSL HMAC,
+# both of which are already linked -- no third-party SDK, one fewer dependency.
+
 set(FILE_INC    ${CMAKE_CURRENT_SOURCE_DIR}/file/source)
 set(SPEECH_INC   ${CMAKE_CURRENT_SOURCE_DIR}/speech/source)
 set(MESSAGE_INC  ${CMAKE_CURRENT_SOURCE_DIR}/message/source)
 set(TRANSMIT_INC ${CMAKE_CURRENT_SOURCE_DIR}/transmit/source)
+set(USER_INC     ${CMAKE_CURRENT_SOURCE_DIR}/user/source)
 # SHA-256 for the derived message id. OpenSSL is already pulled in by brpc; named
 # explicitly here so the transmit targets do not depend on that being true.
 set(CRYPTO_LIBS crypto)
@@ -334,4 +355,60 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transmit/test/transmit_client.cc)
     target_include_directories(transmit_client PRIVATE ${COMMON_INC} ${TRANSMIT_INC})
     target_link_libraries(transmit_client PRIVATE myim_proto
         ${MYSQL_LIBS} ${MQ_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${CRYPTO_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# ------------------------------------------------------------- user service
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/test/unit_test.cc)
+    add_executable(user_unit_test user/test/unit_test.cc)
+    target_include_directories(user_unit_test PRIVATE ${COMMON_INC} ${USER_INC})
+    target_link_libraries(user_unit_test PRIVATE myim_proto
+        ${MYSQL_LIBS} ${CRYPTO_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/test/direct_test.cc)
+    add_executable(user_direct_test user/test/direct_test.cc)
+    target_include_directories(user_direct_test PRIVATE ${COMMON_INC} ${USER_INC})
+    target_link_libraries(user_direct_test PRIVATE myim_proto
+        ${MYSQL_LIBS} ${ES_LIBS} ${REDIS_LIBS} ${BRPC_LIBS} ${CRYPTO_LIBS}
+        ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/source/user_server.cc)
+    add_executable(user_server user/source/user_server.cc)
+    target_include_directories(user_server PRIVATE ${COMMON_INC} ${USER_INC})
+    target_link_libraries(user_server PRIVATE myim_proto
+        ${MYSQL_LIBS} ${ES_LIBS} ${REDIS_LIBS} ${BRPC_LIBS} ${ETCD_LIBS}
+        ${CRYPTO_LIBS} ${LOG_LIBS})
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/test/user_client.cc)
+    add_executable(user_client user/test/user_client.cc)
+    target_include_directories(user_client PRIVATE ${COMMON_INC} ${USER_INC})
+    target_link_libraries(user_client PRIVATE myim_proto
+        ${MYSQL_LIBS} ${ES_LIBS} ${REDIS_LIBS} ${BRPC_LIBS} ${ETCD_LIBS}
+        ${CRYPTO_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# Manual acceptance for the real SMS provider: sends one code to a phone given
+# in the flagfile and waits for it to be typed back. Deliberately NOT part of
+# any gtest binary -- it needs a human holding a phone, it costs money, and the
+# provider rate-limits repeats, none of which belongs in a suite meant to run
+# unattended.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/test/sms_manual_check.cc)
+    add_executable(sms_manual_check user/test/sms_manual_check.cc)
+    target_include_directories(sms_manual_check PRIVATE ${COMMON_INC} ${USER_INC})
+    target_link_libraries(sms_manual_check PRIVATE
+        ${ES_LIBS} ${CRYPTO_LIBS} gflags ${LOG_LIBS})
+endif()
+
+# Contract handover: the message service against the REAL user service. Needs
+# both servers running and the message suite's stub NOT registered, which is why
+# it is a separate binary rather than a case inside either suite -- each of those
+# starts a stub of the other side.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/test/handover_check.cc)
+    add_executable(handover_check user/test/handover_check.cc)
+    target_include_directories(handover_check PRIVATE ${COMMON_INC} ${USER_INC} ${MESSAGE_INC})
+    target_link_libraries(handover_check PRIVATE myim_proto
+        ${MYSQL_LIBS} ${ES_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${CRYPTO_LIBS}
+        ${GTEST_LIBS} ${LOG_LIBS})
 endif()
