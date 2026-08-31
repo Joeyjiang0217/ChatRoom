@@ -15,9 +15,15 @@
 // session. Skipping this check is what lets any logged-in user who learns a
 // chat_session_id read that entire conversation.
 //
-// TODO(friend-service): once myim/friend exists, replace the direct read with
-// an RPC to it (or with membership carried in the gateway-issued credential, to
-// avoid a round trip per query) and move this declaration over there.
+// STATUS (myim/friend now exists): the friend service is the WRITER of this
+// table -- it inserts members when a friend request is accepted and when a group
+// is created -- and it exposes GetSessionMembers as the replacement for the
+// direct read. The message and transmit services still read the table straight
+// through common/session_member_table.hpp, deliberately: switching them is a
+// behavioural change to two services that are already tested and green, and it
+// buys nothing until service-to-service authentication exists.
+// TODO(friend-service): move those two readers onto GetSessionMembers, then this
+// declaration and common/session_member_table.hpp both go away.
 #include <string>
 #include <odb/core.hxx>
 
@@ -53,6 +59,14 @@ private:
     // session twice -- duplicates would not break the check itself, but they
     // make every membership count wrong.
     #pragma db index("session_user_i") unique members(_session_id, _user_id)
+
+    // The other direction: "which sessions does this user belong to", which is
+    // the first query of every conversation list. The index above cannot serve
+    // it -- session_id leads, so a lookup by user_id alone would scan -- and
+    // reordering it is not an option either, because the membership check
+    // filters on session_id and is by far the hotter path. Hence a second index
+    // rather than a different one.
+    #pragma db index("member_user_i") members(_user_id, _session_id)
 };
 
 }  // namespace chat_im

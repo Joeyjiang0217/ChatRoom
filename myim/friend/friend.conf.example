@@ -1,0 +1,51 @@
+# Friend service configuration. Copy to friend.conf and fill in the secrets.
+#
+#     ./friend_server --flagfile=../friend/friend.conf
+#
+# friend.conf is git-ignored because it holds a database password; this file is
+# the template that is committed.
+
+# --- logging ---
+--run_mode=false
+--log_file=./friend_server.log
+--log_level=0
+
+# --- mysql ---
+# The four tables this service owns: relation, friend_apply, chat_session and
+# chat_session_member. Apply the schema by hand before starting:
+#   mysql -u chat_im -p chat_im < build/generated/relation.sql
+#   mysql -u chat_im -p chat_im < build/generated/friend_apply.sql
+#   mysql -u chat_im -p chat_im < build/generated/chat_session.sql
+#   mysql -u chat_im -p chat_im < build/generated/chat_session_member.sql
+--mysql_host=127.0.0.1
+--mysql_port=3306
+--mysql_user=chat_im
+--mysql_pswd=CHANGEME
+--mysql_db=chat_im
+# utf8mb4, not utf8: a group name may contain an emoji, and MySQL's "utf8" is
+# utf8mb3 -- three bytes per character, so a four-byte character fails at the
+# CONNECTION level even when the column itself is utf8mb4.
+--mysql_cset=utf8mb4
+--mysql_pool_count=4
+
+# --- upstreams ---
+# Every request resolves its session through the user service, so this service
+# can serve nothing while that one is unreachable. That is not gated at startup
+# on purpose -- see the note in friend_server.hpp.
+--user_service=/service/user_service
+# Conversation previews only. A failure here degrades the list, never fails it.
+--message_service=/service/message_service
+--breaker_threshold=5
+--breaker_cooldown_ms=10000
+
+# --- rpc / registration ---
+--listen_port=10006
+--idle_timeout=-1
+# brpc raises this but never lowers it: the real worker count is at least nine
+# (8 + BTHREAD_EPOLL_THREAD_NUM) whatever is asked for here.
+--rpc_threads=4
+--access_host=127.0.0.1:10006
+--registry_host=http://127.0.0.1:2379
+--base_service=/service
+--instance_name=/friend_service/instance-1
+--shutdown_grace_ms=1000

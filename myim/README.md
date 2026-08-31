@@ -12,6 +12,7 @@ discovery — no caller anywhere contains a hardcoded address.
 | [`message/`](message/) | 10003 | persists chat messages and answers history and search | MySQL + Elasticsearch |
 | [`transmit/`](transmit/) | 10004 | authorizes a send, assembles the message, queues it | **none** |
 | [`user/`](user/) | 10005 | identity, authentication, profile and user search | MySQL + Redis + Elasticsearch |
+| [`friend/`](friend/) | 10006 | relationships, friend requests and the conversations they create | MySQL |
 
 The set is an instructive one. `file` owns data and cannot be scaled by
 simply adding processes; `speech` owns nothing, yet cannot be scaled by adding
@@ -194,11 +195,14 @@ every one of these services would have been terminated outright by
 `docker stop` — the ordered shutdown would only ever have run under a human
 pressing Ctrl-C. Verified under ASan with traffic in flight.
 
-⚠️ The user service is **not implemented in this repository** — `message` reaches
-it only through the proto contract and etcd, and the tests stand up a scriptable
-stub in its place. `chat_session_member` is likewise a table the friend service
-will own; it is read directly here, with a `TODO` marking the RPC that should
-replace it.
+⚠️ `message` was written before the user service existed, against nothing but
+the proto contract and etcd, and its own tests still stand up a scriptable stub in
+that place. `handover_check` is the proof the claim held: it drives this service
+against the REAL user service with the stub unregistered, and nothing on this side
+changed. `chat_session_member` is the same story a second time — the friend service
+now owns and writes it, and exposes `GetSessionMembers` to replace the direct read
+here, which is still marked with a `TODO` rather than done (see the friend section
+for why not yet).
 
 ---
 
@@ -378,11 +382,77 @@ login credential here.
 
 ---
 
+## friend — relationships and the conversations they create
+
+Owns four tables — `relation`, `friend_apply`, `chat_session`,
+`chat_session_member` — and no profile data at all. Every response it produces is
+its own rows plus one batch call to the user service and, for conversation
+previews, one to the message service. It is the first service here with **two**
+upstreams, and the first whose own answer is worthless without someone else's.
+
+**Ten RPCs, none of which takes a `user_id` from the caller.** It keeps no
+session state: every request resolves its `session_id` through the user service.
+That costs one extra round trip per request and means this service can serve
+nothing while the user service is unreachable — a deliberate trade, because the
+alternative (trusting a caller-supplied id, as the reference does) lets anyone
+who can reach the port enumerate any group's members, delete anyone's friends and
+read any user's conversation list.
+
+★ **Accepting a friend request is one transaction over four tables.** It settles
+the application, writes both directions of the relationship, ensures the pair's
+session exists and adds both memberships — or does none of it. The reference does
+this in four separate transactions and *deletes* the application first, so a
+failure part way leaves two people who are friends with no conversation to talk
+in, and a retry answers "no such friend request" although the first attempt
+succeeded.
+
+★ **`chat_session.pair_key` makes "one conversation per pair" a database
+invariant.** For a single chat it holds the two member ids sorted and joined, and
+it is UNIQUE, so two people accepting each other's simultaneous requests derive
+the same key and exactly one session can exist. Three things follow: the race
+cannot produce a duplicate; finding a pair's session is one point lookup instead
+of a three-table join; and the peer of a conversation is derivable from the
+session row itself, so rendering a conversation list needs no second query
+against the member table. NULL for groups — never `""`, because a unique index
+permits many NULLs and only one empty string.
+
+**Applications are settled, not deleted.** The row carries a status, so the
+transition is observable and the RPC is idempotent through the `event_id` the
+client already holds — a key from outside the retry boundary, the same property
+the transmit service's derived message id provides. Retrying an accept after a
+reject reports that it is rejected, rather than silently believing the retry won.
+
+**Removing a friend keeps the conversation.** The message service authorizes
+history reads by membership, so deleting the membership rows — what the reference
+does — makes the whole conversation unreadable rather than merely closed. The
+relationship ends; the record of it stays.
+
+**Lists degrade rather than fail.** Friends and conversations come from this
+service's own tables and are always returned; a profile or preview that could not
+be fetched leaves the id in place and sets `partial=true`. The reference fails the
+entire call, so one slow profile lookup blanks the user's conversation list. Each
+page costs exactly one profile call and one preview call — `GetSessionsLastMsg`,
+the batch RPC added while building the message service, has its first caller
+here; the reference asks for the last message of each session one at a time.
+
+⚠️ `GetSessionMembers` is the migration target for
+`common/session_member_table.hpp`. The message and transmit services still read
+`chat_session_member` directly, deliberately: switching them is a behavioural
+change to two services that are already tested and green, and it buys nothing
+until service-to-service authentication exists. What *is* proven today is that the
+hand-over holds in the direction that matters — `friend_client` creates a session
+here, sends a message into it through the transmit service, and reads it back as
+a preview, which only works if the rows this service writes are the rows that
+service reads.
+
+---
+
 ## Layout
 
 ```
 proto/                    service contracts
-odb/                      ODB-mapped persistent objects (message, membership, backlog, user)
+odb/                      ODB-mapped persistent objects (message, membership, backlog,
+                          user, relation, friend_apply, chat_session)
 common/utils.hpp          id generation and validation, binary-safe file I/O
 common/logger.hpp         spdlog wrapper with file:line macros
 common/etcd.hpp           Registry (provider side) and Discovery (caller side)
@@ -391,12 +461,23 @@ common/mysql.hpp          connection factory, error classification, retry policy
 common/es.hpp             index creation, idempotent upsert, bounded search
 common/mq.hpp             AMQP client: durable topology, persistent publishes,
                           consumer with ack / requeue / dead-letter
+common/text_policy.hpp    UTF-8 validation, code-point length, session-id shape --
+                          the primitives user and friend both build rules on
 common/session_member_table.hpp  chat_session_member, read by two services
+                          (the friend service writes it; GetSessionMembers replaces this)
 common/message_limits.hpp        size limits the producer and consumer must share
 common/consume_result.hpp the three-state verdict, split out so policy code
                           needs no AMQP linkage
 common/breaker.hpp        circuit breaker with an injectable clock
 third/aip-cpp-sdk/        vendored third-party SDK (not my code)
+
+friend/source/friend_policy.hpp     pure rules: pair key, member-list normalisation
+friend/source/friend_store.hpp      one class of OPERATIONS over four tables, one
+                                    transaction each
+friend/source/friend_upstream.hpp   the two upstream clients, each behind a breaker
+friend/source/friend_service.hpp    10 RPC handlers
+friend/source/friend_server.{hpp,cc} server, builder, startup gate, shutdown order
+friend/test/                        unit / direct (stubbed upstreams) / discovery tiers
 
 file/source/file_service.hpp        the four RPC handlers
 file/source/file_server.{hpp,cc}    server, builder, entry point
@@ -460,16 +541,26 @@ Requires a reachable etcd (default `http://127.0.0.1:2379`).
 ./build/speech_server  --listen_port=10001 --secret_file=./secret.txt
 ./build/message_server  --flagfile=../message/message.conf
 ./build/transmit_server --flagfile=../transmit/transmit.conf
+./build/user_server     --flagfile=../user/user.conf
+./build/friend_server   --flagfile=../friend/friend.conf
 ```
+
+Start order does not matter. Nothing here gates its own startup on another
+service being present: discovery is eventually consistent, so requiring a
+neighbour at boot would turn a few seconds of ordering into a crash loop and make
+deployment order a hard constraint between services. A service that cannot yet
+reach a dependency answers "temporarily unavailable" for as long as that is true.
 
 `secret.txt` holds three lines — app id, api key, secret key — and is
 git-ignored. Credentials never appear in source or in a committed config, and
 the server verifies them at startup: wrong keys abort the process instead of
 surfacing on someone's first request.
 
-`message` needs MySQL, Elasticsearch and RabbitMQ as well as etcd, and takes its
-configuration from a git-ignored flagfile (copy
-[`message/message.conf.example`](message/message.conf.example)). A flagfile
+`message`, `transmit`, `user` and `friend` each take their configuration from a
+git-ignored flagfile (copy the matching `*.conf.example`). `message` needs MySQL,
+Elasticsearch and RabbitMQ as well as etcd; `user` needs MySQL, Redis and
+Elasticsearch; `friend` needs MySQL only, and reaches the user and message
+services through discovery. A flagfile
 rather than flags, because argv is world-readable through `ps`; and a flagfile
 rather than defaults in the source, because a password committed once is
 committed forever.
@@ -499,6 +590,9 @@ mysql -u chat_im -p chat_im < build/generated/chat_session_member.sql
 mysql -u chat_im -p chat_im < build/generated/index_backlog.sql
 mysql -u chat_im -p chat_im < build/generated/user.sql
 mysql -u chat_im -p chat_im < build/generated/user_index_backlog.sql
+mysql -u chat_im -p chat_im < build/generated/relation.sql
+mysql -u chat_im -p chat_im < build/generated/friend_apply.sql
+mysql -u chat_im -p chat_im < build/generated/chat_session.sql
 ```
 
 ⚠️ Each file begins with `DROP TABLE IF EXISTS`, so this creates a schema, it
@@ -519,6 +613,8 @@ Three tiers per service, plus one manual smoke test.
 ./build/message_unit_test
 ./build/transmit_unit_test
 
+./build/friend_unit_test
+
 # tier 2 — real RPC, no service discovery (speech uses a fake upstream)
 ./build/file_direct_server &  ./build/file_direct_client
 ./build/speech_direct_server --max_inflight=2 --fake_latency_ms=200 &
@@ -537,6 +633,14 @@ cd build && ./transmit_direct_test --flagfile=../message/test.conf
 # Elasticsearch, and re-reads its own log file afterwards to assert no
 # clear-text password was ever written to it.
 cd build && ./user_direct_test --flagfile=../message/test.conf
+
+# friend tier 2 drives the service in-process against real MySQL, with BOTH of
+# its upstreams stubbed as real brpc servers reached through the real client code
+# -- the discovery callbacks are driven by hand instead of by etcd. Faking the
+# clients instead would leave its two hardest properties untested: one batched
+# call per page, and degradation rather than failure when a decoration is
+# unavailable.
+cd build && ./friend_direct_test --flagfile=../friend/friend.conf
 
 # tier 3 — service discovery + full matrix
 ./build/file_client --storage_path=./data/
@@ -563,6 +667,18 @@ cd build && ./transmit_client --flagfile=../message/test.conf
 # fast a stopping instance is withdrawn from the registry.
 cd build && ./user_server --flagfile=../user/user.conf &
 cd build && ./user_client
+
+# friend tier 3 needs FOUR servers, because the case worth having crosses all of
+# them: the friend service creates a session, the transmit service authorizes a
+# send into it by reading the membership rows the friend service wrote, the
+# message service stores the message, and the friend service reads it back as the
+# conversation preview. That is the borrowed-table hand-over, tested in the
+# direction that matters, and no single service's own suite can cover it.
+cd build && ./user_server     --flagfile=../user/user.conf     &
+cd build && ./message_server  --flagfile=../message/message.conf &
+cd build && ./transmit_server --flagfile=../transmit/transmit.conf &
+cd build && ./friend_server   --flagfile=../friend/friend.conf  &
+cd build && ./friend_client   --flagfile=../friend/friend.conf
 
 # Contract handover. The message service was built and tested against a STUB of
 # GetMultiUserInfo long before the user service existed; this is the check that

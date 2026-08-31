@@ -17,7 +17,7 @@ set(PROTO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/proto)
 set(GEN_DIR   ${CMAKE_CURRENT_BINARY_DIR}/generated)
 file(MAKE_DIRECTORY ${GEN_DIR})
 
-set(PROTO_FILES base.proto file.proto speech.proto message.proto user.proto transmit.proto)
+set(PROTO_FILES base.proto file.proto speech.proto message.proto user.proto transmit.proto friend.proto)
 
 set(PROTO_SRCS "")
 set(PROTO_HDRS "")
@@ -64,7 +64,8 @@ target_link_libraries(myim_proto PUBLIC protobuf)
 find_program(ODB_EXE odb REQUIRED)
 
 set(ODB_DIR   ${CMAKE_CURRENT_SOURCE_DIR}/odb)
-set(ODB_FILES message.hxx chat_session_member.hxx index_backlog.hxx user.hxx user_index_backlog.hxx)
+set(ODB_FILES message.hxx chat_session_member.hxx index_backlog.hxx user.hxx user_index_backlog.hxx
+              relation.hxx friend_apply.hxx chat_session.hxx)
 
 set(ODB_SRCS "")
 set(ODB_OUTS "")
@@ -179,6 +180,7 @@ set(SPEECH_INC   ${CMAKE_CURRENT_SOURCE_DIR}/speech/source)
 set(MESSAGE_INC  ${CMAKE_CURRENT_SOURCE_DIR}/message/source)
 set(TRANSMIT_INC ${CMAKE_CURRENT_SOURCE_DIR}/transmit/source)
 set(USER_INC     ${CMAKE_CURRENT_SOURCE_DIR}/user/source)
+set(FRIEND_INC   ${CMAKE_CURRENT_SOURCE_DIR}/friend/source)
 # SHA-256 for the derived message id. OpenSSL is already pulled in by brpc; named
 # explicitly here so the transmit targets do not depend on that being true.
 set(CRYPTO_LIBS crypto)
@@ -411,4 +413,43 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/user/test/handover_check.cc)
     target_link_libraries(handover_check PRIVATE myim_proto
         ${MYSQL_LIBS} ${ES_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${CRYPTO_LIBS}
         ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# ----------------------------------------------------------- friend service
+# Local unit tests: relation/apply/session policy and the pair-key derivation.
+# No database, no network -- the derivations and the validation rules are pure
+# functions so that exhausting them costs nothing.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/friend/test/unit_test.cc)
+    add_executable(friend_unit_test friend/test/unit_test.cc)
+    target_include_directories(friend_unit_test PRIVATE ${COMMON_INC} ${FRIEND_INC})
+    target_link_libraries(friend_unit_test PRIVATE myim_proto
+        ${MYSQL_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# Integration against real MySQL but WITHOUT etcd. This service has two
+# upstreams (user and message), and both are stubbed in-process here: the point
+# of this tier is that a failure is unambiguously this service's own logic and
+# not how it discovered someone else.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/friend/test/direct_test.cc)
+    add_executable(friend_direct_test friend/test/direct_test.cc)
+    target_include_directories(friend_direct_test PRIVATE ${COMMON_INC} ${FRIEND_INC})
+    target_link_libraries(friend_direct_test PRIVATE myim_proto
+        ${MYSQL_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# Production server: builder pattern + etcd registration + gflags config.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/friend/source/friend_server.cc)
+    add_executable(friend_server friend/source/friend_server.cc)
+    target_include_directories(friend_server PRIVATE ${COMMON_INC} ${FRIEND_INC})
+    target_link_libraries(friend_server PRIVATE myim_proto
+        ${MYSQL_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${LOG_LIBS})
+endif()
+
+# Integration test client: service discovery + full gtest matrix. Contains no ip
+# address at all -- finding the service through etcd is part of what it tests.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/friend/test/friend_client.cc)
+    add_executable(friend_client friend/test/friend_client.cc)
+    target_include_directories(friend_client PRIVATE ${COMMON_INC} ${FRIEND_INC})
+    target_link_libraries(friend_client PRIVATE myim_proto
+        ${MYSQL_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
 endif()

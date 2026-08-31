@@ -1,0 +1,390 @@
+syntax = "proto3";
+package chat_im;
+import "base.proto";
+
+option cc_generic_services = true;
+
+// Contract for the friend service: it owns RELATIONSHIPS and the CONVERSATIONS
+// that relationships create. It owns no user profile and no message -- every
+// response here is assembled from its own three tables plus a batch call to the
+// user service and, for conversation previews, one to the message service.
+//
+// ── Conventions carried over from user.proto ────────────────────────────────
+//
+// `request_id` on every message; failures reported as `success=false` + `errmsg`
+// rather than as a controller error (brpc retries several transport failures on
+// other nodes by default, which for "already friends" is pure amplification).
+//
+// ★ Every user-facing request carries `session_id` and NO user_id. This service
+// has no session store of its own: it resolves the session by calling the user
+// service's AuthenticateSession. That costs one extra RPC per request and makes
+// this service unable to serve anyone while the user service is unreachable --
+// a deliberate trade, because the alternative (trusting a caller-supplied
+// user_id, which is what the reference implementation does) means anyone able to
+// reach this port can read any group's member list, delete anyone's friends, and
+// pull any user's conversation list.
+//
+// ── ★ Idempotency ──────────────────────────────────────────────────────────
+//
+// Three RPCs here have side effects, and every one of them is idempotent
+// through a key that comes from OUTSIDE the retry boundary:
+//
+//   FriendAdd         -- the (applicant, respondent) pair. Re-applying returns
+//                        the SAME event_id instead of creating a second event.
+//   FriendAddProcess  -- `event_id`, which the caller obtained from the pending
+//                        list. Re-processing a settled event returns what it was
+//                        settled to.
+//   FriendRemove      -- the (caller, peer) pair. Removing a non-friend succeeds.
+//
+// This matters because the same operation touches up to four tables. The
+// reference implementation DELETES the application row as its first step, so a
+// retry finds no event and answers "no such application" -- while the first
+// attempt had in fact succeeded and the two are now friends. Recording the
+// transition instead of erasing it is what makes the retry answerable.
+
+// ============================================================================
+//  Shared types
+// ============================================================================
+
+// Persisted as a TINYINT in `chat_session`. ★ Values are FROZEN.
+enum SessionKind {
+    SINGLE = 0;  // exactly two members, created by accepting a friend request
+    GROUP  = 1;  // two or more members, created explicitly
+}
+
+// What the caller's relationship to a search result already is.
+//
+// The reference implementation FILTERS existing friends out of search results,
+// which reads as a bug to the user: searching for a friend's nickname returns
+// nothing at all. Returning the state instead lets the client render "already
+// friends" or "request sent" -- and it costs nothing, because the relation and
+// application rows have to be read anyway to do the filtering.
+enum RelationState {
+    STRANGER     = 0;
+    FRIEND       = 1;
+    APPLIED_BY_ME = 2;  // the caller has a pending application to this user
+    APPLIED_TO_ME = 3;  // this user has a pending application to the caller
+}
+
+// Keyset cursor for the paginated lists here. Same reasoning as MsgCursor in
+// base.proto: an offset drifts while rows are being inserted, and a cursor over
+// a non-unique column is not a total order -- so the id is carried as the
+// tie-breaker.
+message ListCursor {
+    int64  create_time = 1;
+    string id          = 2;  // peer_id / chat_session_id / event_id, per list
+}
+
+// ============================================================================
+//  Friend list
+// ============================================================================
+
+// ★ Paginated, unlike the reference's unbounded list.
+//
+// Not a style preference: assembling a page requires one GetMultiUserInfo call
+// per page, and that RPC refuses batches over 100 ids. An unbounded friend list
+// therefore does not degrade for a user with 5000 friends -- it fails outright,
+// permanently, for exactly the users who most need it to work.
+message GetFriendListReq {
+    string     request_id = 1;
+    string     session_id = 2;
+    int32      size       = 3;  // required; clamped to kMaxPageSize server side
+    ListCursor cursor     = 4;  // unset = first page
+}
+message GetFriendListRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    repeated UserInfo friend_list = 4;
+    // Set when there are more pages. Absent means this was the last one --
+    // which is not the same as an empty page, and clients must not infer one
+    // from the other.
+    ListCursor next_cursor = 5;
+    // ⚠️ True when the friend ids were read but their profiles could not be
+    // fetched. The list is still returned, with ids and empty profiles: a
+    // conversation list that renders without nicknames is worse than nothing
+    // only if the client is not told. See "Degradation" below.
+    bool     partial    = 6;
+}
+
+// ============================================================================
+//  Friend requests
+// ============================================================================
+
+// ⚠️ There is no `user_id` for the applicant: it is the caller, resolved from
+// the session.
+message FriendAddReq {
+    string request_id    = 1;
+    string session_id    = 2;
+    string respondent_id = 3;
+}
+message FriendAddRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    // Stable per (applicant, respondent) pair: applying twice returns this same
+    // value rather than minting a second event. The client presents it back in
+    // FriendAddProcess, which is what makes that call idempotent.
+    string event_id   = 4;
+}
+
+message GetPendingFriendEventListReq {
+    string     request_id = 1;
+    string     session_id = 2;
+    int32      size       = 3;
+    ListCursor cursor     = 4;
+}
+
+// ⚠️ `event_id` is mandatory here and really is populated.
+//
+// The reference declares this field, never sets it, and its processing RPC
+// never reads one -- it identifies the application by the two user ids instead.
+// Two defects propping each other up: fixing either alone breaks the flow.
+message FriendEvent {
+    string   event_id   = 1;
+    UserInfo applicant  = 2;
+    int64    apply_time = 3;  // milliseconds since epoch
+}
+message GetPendingFriendEventListRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    repeated FriendEvent events = 4;
+    ListCursor next_cursor = 5;
+    bool     partial    = 6;
+}
+
+// ★ The applicant is NOT in this request. `event_id` identifies the
+// application, and the service checks that its respondent is the caller.
+//
+// The reference takes both user ids from the request and looks the application
+// up by the pair, so it will happily settle an application addressed to someone
+// else -- and, because the caller also supplies its own id, settle it as anyone.
+message FriendAddProcessReq {
+    string request_id = 1;
+    string session_id = 2;
+    string event_id   = 3;
+    bool   agree      = 4;
+}
+message FriendAddProcessRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    // The single chat session for the pair, present only when the application
+    // was accepted. Stable: re-processing the same event returns the same id,
+    // because the session is keyed by the member pair and not minted afresh.
+    string chat_session_id = 4;
+    // What the event is settled to NOW -- which may be what a previous attempt
+    // settled it to rather than what this call asked for. A client that retries
+    // an "accept" after a timeout and gets `agreed=false` learns that the
+    // earlier attempt was a reject, instead of silently believing its retry won.
+    bool   agreed     = 5;
+}
+
+// ============================================================================
+//  Friend removal
+// ============================================================================
+
+// ★ Removing a friend does NOT delete the chat session or its members.
+//
+// The message service authorizes history reads by membership, so deleting the
+// membership rows -- which is what the reference does -- makes the entire
+// conversation unreadable rather than merely closed. The relationship ends, the
+// record of it stays: history remains readable and sending is refused because
+// the two are no longer friends.
+//
+// ⚠️ This is a product decision, not an implementation detail, and it is the one
+// place where this contract deliberately keeps rows the reference removes.
+message FriendRemoveReq {
+    string request_id = 1;
+    string session_id = 2;
+    string peer_id    = 3;
+}
+message FriendRemoveRsp {
+    string request_id = 1;
+    bool   success    = 2;  // idempotent: removing a non-friend succeeds
+    string errmsg     = 3;
+}
+
+// ============================================================================
+//  Search
+// ============================================================================
+
+// This service does NOT query Elasticsearch. It forwards to the user service's
+// UserSearch and annotates the results.
+//
+// The index is owned and written by the user service; the reference has the
+// friend service query it directly, which gives one index two owners and means
+// its mapping cannot change without a coordinated deploy of two services. The
+// annotation is the part that genuinely belongs here, because only this service
+// knows who is already a friend.
+message FriendSearchReq {
+    string request_id = 1;
+    string session_id = 2;
+    string keyword    = 3;
+    int32  size       = 4;  // required; clamped server side
+}
+message SearchHit {
+    UserInfo      user  = 1;
+    RelationState state = 2;
+}
+message FriendSearchRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    repeated SearchHit hits = 4;
+}
+
+// ============================================================================
+//  Chat sessions
+// ============================================================================
+
+// One entry of a conversation list.
+//
+// For a SINGLE session the display name and avatar are the PEER's, so they are
+// not stored anywhere -- they are resolved per request from the user service.
+// That is why `name` and `avatar_id` are here rather than being read straight
+// out of the session row.
+message ChatSessionInfo {
+    string      chat_session_id = 1;
+    SessionKind kind            = 2;
+    string      name            = 3;  // group name, or the peer's nickname
+    string      avatar_id       = 4;  // group avatar (unset), or the peer's
+    // Present only for SINGLE sessions: who the other member is. Derived from
+    // the session row itself, with no second query against the member table.
+    string      peer_id         = 5;
+    // The most recent message, for the preview line. ABSENT means either that
+    // the conversation is empty or that the message service could not be
+    // reached -- `partial` on the response distinguishes the two, and clients
+    // must check it before rendering "no messages yet".
+    MessageInfo last_message    = 6;
+}
+
+message GetChatSessionListReq {
+    string     request_id = 1;
+    string     session_id = 2;
+    int32      size       = 3;
+    ListCursor cursor     = 4;
+}
+message GetChatSessionListRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    repeated ChatSessionInfo chat_session_info_list = 4;
+    ListCursor next_cursor = 5;
+    // ⚠️ True when profiles or previews are missing because an upstream could
+    // not be reached. The sessions themselves come from this service's own
+    // table and are always returned -- see "Degradation" below.
+    bool     partial    = 6;
+}
+
+// ★ The creator is added to the member list by the SERVICE, not by the client.
+//
+// The reference's comment asks the client to remember to include itself. A
+// client that forgets creates a group it is not in: nobody can administer it,
+// and it appears in nobody's conversation list.
+//
+// Members must be the creator's friends. Without that rule this RPC is a way to
+// put arbitrary strangers into a group with you, which is a spam primitive.
+message ChatSessionCreateReq {
+    string   request_id = 1;
+    string   session_id = 2;
+    string   name       = 3;  // required for a group
+    repeated string member_id_list = 4;  // the creator may be omitted or included
+}
+message ChatSessionCreateRsp {
+    string          request_id = 1;
+    bool            success    = 2;
+    string          errmsg     = 3;
+    ChatSessionInfo chat_session_info = 4;
+}
+
+// ★ Requires the caller to be a member. The reference takes a session id and
+// returns its member list to anyone who asks, so knowing a session id is enough
+// to enumerate a private group.
+message GetChatSessionMemberReq {
+    string     request_id      = 1;
+    string     session_id      = 2;
+    string     chat_session_id = 3;
+    int32      size            = 4;
+    ListCursor cursor          = 5;
+}
+message GetChatSessionMemberRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    repeated UserInfo member_info_list = 4;
+    ListCursor next_cursor = 5;
+    bool     partial    = 6;
+}
+
+// ============================================================================
+//  Internal: session membership
+// ============================================================================
+
+// ★ The migration target for common/session_member_table.hpp.
+//
+// The message and transmit services currently read `chat_session_member`
+// directly, because this service did not exist when they were written. This RPC
+// is what replaces that read: it takes a chat_session_id rather than a session,
+// because its callers are services acting on their own data, exactly like
+// GetMultiUserInfo in user.proto.
+//
+// ⚠️ The same exemption and the same cost: anything able to reach this port can
+// enumerate any session's membership. Bounded here by kMaxMembersPerSession,
+// but not removed -- service-to-service authentication is not implemented.
+//
+// Returning three outcomes, not two: `success=false` means the lookup could not
+// be performed (retry), `success=true` with `exists=false` means there is no
+// such session (do not retry). Collapsing them is what makes a database blip
+// read as "this session has no members", which downstream turns into a message
+// delivered to nobody while the sender is told it was sent.
+message GetSessionMembersReq {
+    string request_id      = 1;
+    string chat_session_id = 2;
+}
+message GetSessionMembersRsp {
+    string   request_id = 1;
+    bool     success    = 2;
+    string   errmsg     = 3;
+    bool     exists     = 4;
+    repeated string member_id_list = 5;
+}
+
+// ============================================================================
+//  Degradation policy (applies to every list above)
+// ============================================================================
+//
+// This service owns relationships and sessions; profiles and message previews
+// belong to other services and are DECORATION. So:
+//
+//   this service's own tables unreachable -> the RPC fails. There is nothing to
+//                                            answer with.
+//   user service unreachable             -> the list is returned with ids and
+//                                            empty profiles, `partial=true`.
+//   message service unreachable          -> the list is returned without
+//                                            previews, `partial=true`.
+//
+// The reference fails the whole call when either upstream fails, so a slow
+// profile lookup blanks the user's entire conversation list. Same principle as
+// the transmit service's refusal to let a decorative dependency veto a send.
+
+service FriendService {
+    // relationships
+    rpc GetFriendList (GetFriendListReq)  returns (GetFriendListRsp);
+    rpc FriendSearch  (FriendSearchReq)   returns (FriendSearchRsp);
+    rpc FriendRemove  (FriendRemoveReq)   returns (FriendRemoveRsp);
+
+    // applications
+    rpc FriendAdd                 (FriendAddReq)                 returns (FriendAddRsp);
+    rpc GetPendingFriendEventList (GetPendingFriendEventListReq) returns (GetPendingFriendEventListRsp);
+    rpc FriendAddProcess          (FriendAddProcessReq)          returns (FriendAddProcessRsp);
+
+    // sessions
+    rpc GetChatSessionList   (GetChatSessionListReq)   returns (GetChatSessionListRsp);
+    rpc ChatSessionCreate    (ChatSessionCreateReq)    returns (ChatSessionCreateRsp);
+    rpc GetChatSessionMember (GetChatSessionMemberReq) returns (GetChatSessionMemberRsp);
+
+    // internal
+    rpc GetSessionMembers (GetSessionMembersReq) returns (GetSessionMembersRsp);
+}
