@@ -231,8 +231,19 @@ message ListCursor {
 }
 ```
 
-- Request: `size` is **required** (and clamped server-side to a maximum), `cursor` is
-  **unset for the first page**.
+- Request: `size` is **required**, `cursor` is **unset for the first page**.
+- ⚠️ **The maximum differs per service, and so does what happens when you exceed it.**
+  This bites: a client that sends 100 everywhere gets empty friend/session/apply/member
+  lists and no obvious reason why.
+
+  | Service | Routes | Max | Over the max |
+  | --- | --- | --- | --- |
+  | **friend** | `get_friend_list`, `get_chat_session_list`, `get_pending_friend_events`, `get_chat_session_member` | **50** | ❌ **rejected** — `200` + `success: false`, `errmsg: invalid page size` |
+  | **message** | `get_recent`, `get_history`, `search_history` | **100** | ✅ **clamped** silently (`size <= 0` ⇒ default 20) |
+
+  Source: `friend/source/friend_policy.hpp` `validPageSize()` (a predicate, hence a
+  refusal) versus `message/source/message_policy.hpp` `clampPageSize()`.
+  **Safe everywhere: 50 or less.**
 - Response: `next_cursor` is **set when more pages exist** and **absent on the last
   page**. Pass it back verbatim as the next request's `cursor`.
 
@@ -469,26 +480,41 @@ The gateway never retries this route internally, for the same reason.
 
 ### File service — 5 routes
 
-| Path | Request → Response | Auth | Retry |
-| --- | --- | --- | --- |
-| `/service/file/prepare_upload` | `PrepareUploadReq` → `Rsp` | session | allowed |
+| Path | Request → Response | Auth | Retry | |
+| --- | --- | --- | --- | --- |
+| `/service/file/prepare_upload` | `PrepareUploadReq` → `Rsp` | session | allowed | reserve an id before uploading |
 | `/service/file/put_single_file` | `PutSingleFileReq` → `Rsp` | session | never |
 | `/service/file/put_multi_file` | `PutMultiFileReq` → `Rsp` | session | never |
 | `/service/file/get_single_file` | `GetSingleFileReq` → `Rsp` | session | allowed |
 | `/service/file/get_multi_file` | `GetMultiFileReq` → `Rsp` | session | allowed |
 
-**Upload is two steps**, so an oversized file fails before you spend the bandwidth:
+**Upload is two steps**, so an oversized file fails before you spend the bandwidth and
+a retry cannot store the same bytes twice:
 
 ```
-1. prepare_upload { file_size }        -> { file_id }
-2. put_single_file { file_data: { file_id, ... } }   -> stored
+1. prepare_upload { file_size }                     -> { file_id }
+2. put_single_file { file_data: { file_name, file_size, file_content, file_id } }
+                                                    -> { file_info: { file_id, ... } }
 3. use file_id as avatar_id / in an ImageMessage / FileMessage
 ```
 
-`prepare_upload` declares the size up front and hands back the `file_id` you must pass
-back in `FileUploadData.file_id`. File bytes travel **inside the protobuf body**, so the
-gateway's 16 MiB body limit is the hard ceiling for one request; the file service has
-its own (lower) per-file limit and will explain it better than a `413` would.
+★ **Why the pre-allocated id matters: it is what makes a retry idempotent.** Resending
+step 2 after a lost response writes the same path, so the file exists once. Pass the id
+from step 1 through unchanged, exactly as you would a `client_msg_id`.
+
+`FileUploadData.file_id` may also be left **empty**, which means "generate one" — a
+single-shot upload with no `prepare_upload` still works, it just has no idempotency
+protection (a retry stores the bytes twice under two ids). Fine for an avatar; not fine
+for a resumable uploader.
+
+⚠️ A supplied `file_id` is validated against a strict allow-list (fixed length, dashes
+at fixed offsets, lowercase hex elsewhere). Anything else — including a path-traversal
+payload — is refused with `malformed file id` and nothing is written. Only pass ids you
+got from `prepare_upload`.
+
+File bytes travel **inside the protobuf body**, so the gateway's 16 MiB body limit is
+the hard ceiling for one request; the file service has its own (lower) per-file limit
+and will explain it better than a `413` would.
 
 ⚠️ These routes get the **30 s** upstream budget rather than 3 s. Set your client
 timeout accordingly.
@@ -588,13 +614,54 @@ message NotifyMessage {
 | `FRIEND_ADD_PROCESS` = 2 | `NotifyFriendAddProcess` | `agreed` + respondent's `UserInfo` | the other side's `add_friend_process` |
 | `FRIEND_REMOVE` = 3 | `NotifyFriendRemove` | **only** `peer_id` | someone's `remove_friend` |
 | `CHAT_SESSION_CREATE` = 4 | `NotifyNewChatSession` | `ChatSessionInfo` | `create_chat_session`, or an accepted friend request |
-| `CHAT_MESSAGE` = 5 | `NotifyNewMessage` | the whole `MessageInfo` | someone's `new_message` |
+| `CHAT_MESSAGE` = 5 | `NotifyNewMessage` | `MessageInfo` — but ⚠️ **`sender` holds only `user_id`** | someone's `new_message` |
 
 - `NOTIFY_UNKNOWN = 0` is reserved so that an unset field can never be mistaken for a
   real event. **Ignore unknown types rather than crashing** — that is what the reserved
   zero is for.
-- `FRIEND_ADD_APPLY` carries the applicant's whole profile, and `CHAT_MESSAGE` the whole
-  message, precisely so a push does not turn into a round trip that can fail on its own.
+- `FRIEND_ADD_APPLY` carries the applicant's whole profile, so that push does not turn
+  into a round trip that can fail on its own.
+
+> ### ⚠️ Not every push is decorated — and `CHAT_MESSAGE` is the one that surprises people
+>
+> | Push | Profile data | |
+> | --- | --- | --- |
+> | `FRIEND_ADD_APPLY` | ✅ full `UserInfo` | the gateway fetches it |
+> | `FRIEND_ADD_PROCESS` | ✅ full `UserInfo` | the gateway fetches it |
+> | `CHAT_SESSION_CREATE` | ✅ `name` / `avatar_id`, **per recipient** | the gateway fills it |
+> | `FRIEND_REMOVE` | ❌ `peer_id` only | you already hold that peer's profile |
+> | **`CHAT_MESSAGE`** | ❌ **`message.sender` holds ONLY `user_id`** | see below |
+>
+> A live-pushed message looks like this — no `nickname`, no `avatar_id`:
+>
+> ```
+> sender { user_id: "8627f73f-c0f5edc6-0000" }
+> ```
+>
+> whereas the **same message read back** through `get_recent` / `get_history` has a fully
+> populated `sender`, because the message storage service hydrates profiles in a batch on
+> the read path. **So a client that renders pushes directly shows a blank name and a
+> default avatar for live messages while history looks correct** — which reads like "it
+> broke when I changed my avatar" and is neither about avatars nor a regression.
+>
+> **This is deliberate, and the reason is worth knowing because it tells you what to do
+> instead.** The transmit service has no user-service channel at all: sending is the
+> highest-QPS path in the system and it is kept free of cross-service calls, and more
+> importantly enrichment happens at **exactly one** point. If the sender's name were
+> stamped in at send time, renaming yourself would make the live push carry the **old**
+> name while a refresh carried the new one — trading a visibly blank field for an
+> invisibly stale one.
+>
+> **✅ What a client should do: resolve `sender.user_id` against your own local cache**
+> and fill in only the fields the server left empty, never overwriting one it sent. In
+> practice you already have the profile — from your own identity, the friend list, the
+> chat-session member list, or a pending friend request. A sensible fallback for a
+> genuinely unknown id is a placeholder derived from the id itself rather than a blank.
+>
+> ⚠️ The one case where you really may not know the sender is a **group** message from a
+> member who is not your friend and whose member list you have not fetched. Treat an
+> unresolvable sender id as a trigger to fetch `get_chat_session_member` once for that
+> session and re-render — that is one fetch **per session**, not per message.
 - `FRIEND_REMOVE` carries only an id, deliberately: you already hold that peer's
   profile, and fetching one to announce that a relationship ended would make the
   announcement depend on the user service being up.
