@@ -1,0 +1,178 @@
+# Builds one multi-architecture image of the whole backend and pushes it to
+# GHCR, so that handing somebody the system is handing them one tag.
+#
+# ★ Why CI rather than a laptop: a multi-arch image needs a real arm64 build,
+#   and the only three ways to get one are a native arm64 machine, QEMU
+#   emulation, or this. QEMU would work and would take most of a day -- brpc and
+#   gRPC under emulation are brutal. GitHub's arm64 runners are native and free
+#   for public repositories, so both architectures build natively, in parallel.
+#
+# ★ Why two jobs plus a merge rather than one `--platform amd64,arm64` build:
+#   a single build step would have to emulate one of the two architectures on
+#   whichever runner it landed on. Building each architecture on its own native
+#   runner and then joining the two by digest into one manifest list is the
+#   standard pattern, and it is roughly ten times faster here.
+name: images
+
+on:
+  push:
+    branches: [main]
+    # A release is a tag: `git tag v1.0 && git push --tags` publishes
+    # ghcr.io/<owner>/myim:v1.0 alongside :latest.
+    tags: ['v*']
+  workflow_dispatch:
+
+# ⚠️ Deliberately NO `paths:` filter. It looks like an obvious saving -- only
+# rebuild when myim/** changes -- but `paths` also applies to TAG pushes, and a
+# tag usually points at a commit that changed nothing, so `paths` would silently
+# skip exactly the builds that matter most. Every push to main rebuilding is
+# affordable because the expensive deps stage is cached; it is the source tree
+# on top that recompiles.
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: myim
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            # Native arm64. Not QEMU -- see the header.
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # GHCR rejects an uppercase path, and this account has one.
+      - name: Normalise the image name
+        id: name
+        run: echo "repo=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Free some disk
+        # The deps stage compiles brpc, gRPC bindings and five other libraries;
+        # a stock runner image ships ~25 GB of Android SDK and toolchains that
+        # this build has no use for and that the build otherwise runs into.
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          # The compiler runs inside the image, so the context is the source
+          # tree, not the deploy directory.
+          context: myim
+          file: myim/deploy/Dockerfile.build
+          platforms: ${{ matrix.platform }}
+          # No tag here on purpose: each architecture is pushed as a bare digest
+          # and the merge job below names the pair. Tagging both would have them
+          # overwrite each other.
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.name.outputs.repo }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          # The deps stage is the expensive one and it changes almost never, so
+          # caching it is the difference between a 45-minute build and a
+          # 5-minute one.
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+
+      - name: Export the digest
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${{ steps.build.outputs.digest }}"
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ strategy.job-index }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  # Elasticsearch plus the IK Chinese analyser. A separate image because it is a
+  # separate base, and a single multi-platform build rather than two native jobs
+  # because nothing is COMPILED here -- the plugin is a Java jar and the base
+  # image is already multi-arch, so there is no emulation cost to avoid.
+  elasticsearch:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Normalise the image name
+        id: name
+        run: echo "repo=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: myim/deploy
+          file: myim/deploy/Dockerfile.elasticsearch
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ steps.name.outputs.repo }}/myim-elasticsearch:7.17.21
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Normalise the image name
+        id: name
+        run: echo "repo=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Join the two digests into one manifest list
+        id: manifest
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          image=${{ env.REGISTRY }}/${{ steps.name.outputs.repo }}/${{ env.IMAGE_NAME }}
+          tags="-t $image:latest -t $image:${GITHUB_SHA::12}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tags="$tags -t $image:${GITHUB_REF_NAME}"
+          fi
+          # This is the step that makes `docker pull` architecture-aware: one
+          # tag, two manifests underneath it, and the client picks.
+          docker buildx imagetools create $tags \
+              $(printf "$image@%s " *)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Show what was published
+        run: |
+          docker buildx imagetools inspect ${{ steps.manifest.outputs.image }}:latest \
+            | grep -E 'Name:|MediaType:|Platform:'

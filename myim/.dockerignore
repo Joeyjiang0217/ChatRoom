@@ -1,0 +1,22 @@
+# Build context for deploy/Dockerfile.build is this directory, because the
+# compiler runs inside the image and needs the sources. Everything below is
+# either a host build artefact or a secret.
+
+# Host builds. ⚠️ Their CMakeCache.txt holds absolute host paths, so letting one
+# into the context risks the in-image cmake reusing it.
+build/
+build-asan/
+
+# Staged binaries for the OTHER (host-build) image path -- ~800 MB, and the
+# whole point of this file is not to ship them.
+deploy/stage/
+deploy/logs/
+
+# Generated configs and credentials. The image takes its config at run time
+# from a mount, never from a layer.
+deploy/conf/
+deploy/.env
+deploy/secrets/
+
+*.log
+.git

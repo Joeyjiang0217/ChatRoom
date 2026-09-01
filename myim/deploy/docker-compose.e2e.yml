@@ -1,0 +1,18 @@
+# Overrides for running the end-to-end suite (build/gateway_client) against this
+# stack from the host:
+#
+#     docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d
+#     docker compose stop speech        # one case is about a MISSING service
+#     ../build/gateway_client
+#
+# Two things the suite needs that production must not have.
+services:
+  gateway:
+    command:
+      - /im/bin/gateway_server
+      - --flagfile=/im/conf/gateway.conf
+      # The suite asserts that a revoked session loses its socket without the
+      # client doing anything. In production that sweep runs every five minutes
+      # -- it is also what renews the session of a connected-but-idle user, so
+      # it is deliberately not cheap to run. A test cannot wait five minutes.
+      - --ws_session_sweep_sec=2

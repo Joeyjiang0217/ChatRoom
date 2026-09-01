@@ -11,6 +11,21 @@ training/speech_demo/
 myim/**/*.conf
 !myim/**/*.conf.example
 
+# ★ 唯一的例外:deploy/conf.demo/ 是【要入库】的。
+# 它由 deploy/scripts/make-demo-conf.sh 从 conf/ 生成,把每个凭据换成 demo 值、
+# 第三方密钥清空,脚本末尾自带一条断言(扫到任何像凭据的东西就退出非零)。
+# published 栈靠它才能「clone 下来直接 up」—— 被上面那条规则连带排除掉的话,
+# 「一条命令跑起来」就不成立了。
+!myim/deploy/conf.demo/*.conf
+
+# 部署产物与部署密钥。deploy/conf/ 是从 myim/<svc>/<svc>.conf 生成的（含口令），
+# deploy/.env 是从 deploy/conf/ 读回来的（含口令），两者都不进库；生成脚本进库。
+# deploy/stage/ 是 ~800MB 的二进制暂存区，deploy/logs/ 是挂进容器的日志目录。
+myim/deploy/.env
+myim/deploy/stage/
+myim/deploy/logs/
+myim/deploy/secrets/
+
 # ============================================================
 #  2. 课件与老师提供的代码仓库 —— 不上传
 # ============================================================

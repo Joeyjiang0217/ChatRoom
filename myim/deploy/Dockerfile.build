@@ -1,0 +1,294 @@
+# syntax=docker/dockerfile:1.7
+# The reproducible, multi-architecture build.
+#
+# ★ Why this file exists, and why Dockerfile.service cannot be made to do the
+#   same job:
+#
+#   Dockerfile.service COPYs a binary that was compiled on the developer's
+#   machine, plus the shared objects scripts/stage.sh collected from that same
+#   machine. It is fast and it works, and it is also structurally incapable of
+#   producing an arm64 image -- `buildx --platform linux/arm64` would happily
+#   label an image arm64 and fill it with x86-64 ELF files, which fails at
+#   `exec` with "exec format error". Cross-building an IMAGE is not
+#   cross-compiling a BINARY.
+#
+#   Here the compiler runs inside the image. So the same `docker buildx build
+#   --platform linux/amd64,linux/arm64` produces one tag that runs on an Intel
+#   Linux box, an Apple Silicon Mac and an arm64 server, and the person you hand
+#   it to types `docker compose up` and knows none of that.
+#
+# ★ Two things the from-source route fixes for free, both of which were latent
+#   ABI hazards on the development machine and both of which arm64 forces:
+#
+#   1. ONE OpenSSL. The development machine has a hand-placed
+#      libmysqlclient-21.so (owned by no package, non-standard SONAME) that
+#      needs OpenSSL 1.1, alongside the distro's OpenSSL 3 -- two OpenSSLs in
+#      one process. Here the distro libmysqlclient21 is used, which links
+#      OpenSSL 3, and OpenSSL 1.1 disappears. It had to: Ubuntu 22.04 arm64 has
+#      no libssl1.1 at all.
+#
+#   2. ONE jsoncpp. The development machine has jsoncpp 1.8.4 (SONAME .19) for
+#      elasticlient next to the distro's 1.9.5 (SONAME .25). elasticlient is
+#      rebuilt here against 1.9.5 and there is only one.
+#
+# ★ ODB is NOT built from source, which is the single biggest simplification
+#   here. Ubuntu packages the ODB compiler and runtime at 2.4.0 while the
+#   development machine has 2.5.0 installed by hand -- and 2.4.0 generates all
+#   32 files from myim/odb/*.hxx without a complaint. That removes the one
+#   dependency whose compiler is a GCC plugin and would have been genuinely
+#   painful to build twice.
+#
+# Build context is myim/ (NOT deploy/), because the compiler needs the sources:
+#
+#     docker buildx build -f deploy/Dockerfile.build \
+#            --platform linux/amd64,linux/arm64 \
+#            -t ghcr.io/<owner>/myim:<tag> --push myim/
+#
+# See .github/workflows/images.yml for the real invocation.
+
+
+ARG UBUNTU=22.04
+
+# =============================================================== stage: deps
+# The six libraries no distribution packages. Each is its own RUN, and brpc --
+# by far the longest at ~10 minutes -- goes FIRST.
+#
+# ⚠️ That ordering is the opposite of what I first wrote, and the first version
+# was simply wrong about how the cache works: Docker invalidates every layer
+# AFTER a changed one, not before. Putting the slow build last means every
+# fiddly two-line fix to cpr or elasticlient rebuilds brpc. Putting it first
+# means it is built once and then never touched again, which it deserves,
+# because it is also the one that never needed fixing.
+FROM ubuntu:${UBUNTU} AS deps
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Pinned to what the development machine actually has, so the image is the same
+# software rather than merely similar software.
+# ⚠️ Neither of these two tags is what the development machine's SONAME
+# suggests, and both cost a failed build to discover. libcpr.so.1.5.1 exists on
+# that machine but libcpr/cpr has no 1.5.1 tag at all, and
+# libelasticlient.so.2.1.0 is a SOVERSION set inside elasticlient's CMake --
+# that repository's newest tag is version-0.2. A SONAME is not a release number.
+#
+# ⚠️⚠️ And cpr must be 1.6.x, not the 1.5.x the SONAME implies: elasticlient
+# calls cpr::Session::SetSslOptions, which is DECLARED in cpr's session.h in
+# 1.5.0 and 1.5.2 and DEFINED in neither -- 1.6.0 is the first tag that
+# actually compiles it. A shared library is allowed to carry an unresolved
+# symbol, so elasticlient links happily and the failure surfaces much later,
+# when the first executable tries to link. The development machine's cpr also
+# reports SONAME 1.5.1 but does export the symbol, so it was built from an
+# untagged master commit somewhere after 1.5.2. Verified by listing symbols on
+# both: 17 cpr symbols referenced, all 17 resolved against 1.6.2.
+ARG CPR_TAG=1.6.2
+ARG ELASTICLIENT_TAG=version-0.2
+ARG REDISPP_TAG=1.3.15
+ARG AMQPCPP_TAG=v4.3.26
+ARG ETCD_TAG=v0.15.4
+ARG BRPC_COMMIT=3c9ff52501215c6ed105be8d31665074d84f0cee
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates pkg-config \
+      libprotobuf-dev protobuf-compiler libgflags-dev libleveldb-dev \
+      libssl-dev libsnappy-dev zlib1g-dev \
+      libcurl4-openssl-dev libjsoncpp-dev libhiredis-dev libev-dev \
+      libgrpc++-dev libgrpc-dev protobuf-compiler-grpc libcpprest-dev \
+      libboost-system-dev libboost-thread-dev \
+      libmysqlclient-dev \
+      libfmt-dev libspdlog-dev libwebsocketpp-dev libgtest-dev \
+      odb libodb-dev libodb-mysql-dev g++-10 \
+      libprotoc-dev \
+ && rm -rf /var/lib/apt/lists/*
+#     ^^^^^^^^^^^^^ ⚠️ libprotoc-dev is NOT libprotobuf-dev, and brpc needs it:
+#     brpc links the protoc LIBRARY because it generates code at build time,
+#     while libprotobuf-dev is the runtime and protobuf-compiler is just the
+#     binary. Without it brpc's configure stops at "Fail to find protoc lib",
+#     which names no package at all.
+#
+#     ⚠️ g++-10 is for the ODB COMPILER, not for this project. odb is a GCC
+#     plugin and the packaged one is built against GCC 10; without it every
+#     invocation fails with "g++-10: error: No such file or directory".
+
+WORKDIR /src
+
+# --- brpc ----------------------------------------------------------------------
+# First, because it is the longest and the most stable. Static, which is how it
+# is linked on the development machine -- there is no libbrpc.so in any of those
+# binaries. WITH_GLOG off: the project logs through spdlog.
+RUN git clone https://github.com/apache/brpc.git \
+ && git -C brpc checkout ${BRPC_COMMIT} \
+ && cmake -S brpc -B brpc/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DWITH_GLOG=OFF -DBUILD_SHARED_LIBS=OFF -DBUILD_UNIT_TESTS=OFF \
+ && cmake --build brpc/build -j"$(nproc)" && cmake --install brpc/build \
+ && rm -rf brpc
+
+# --- cpr -----------------------------------------------------------------------
+# USE_SYSTEM_CURL, or it vendors its own curl and we are back to two of something.
+RUN git clone --depth 1 --branch ${CPR_TAG} https://github.com/libcpr/cpr.git \
+ && cmake -S cpr -B cpr/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_SHARED_LIBS=ON -DUSE_SYSTEM_CURL=ON \
+      -DBUILD_CPR_TESTS=OFF -DCPR_BUILD_TESTS=OFF \
+ && cmake --build cpr/build -j"$(nproc)" && cmake --install cpr/build \
+ && rm -rf cpr
+
+# --- elasticlient --------------------------------------------------------------
+# ★ USE_ALL_SYSTEM_LIBS is the whole point of this entry. By default
+# elasticlient add_subdirectory()s the cpr AND jsoncpp it carries as git
+# submodules -- which is very probably how the development machine ended up
+# with jsoncpp 1.8.4 sitting next to the distro's 1.9.5, and with an
+# elasticlient whose DT_NEEDED says libjsoncpp.so.19 while it calls a symbol
+# only .25 exports. Told to use the system ones, there is exactly one cpr (the
+# layer above) and exactly one jsoncpp (the distro's).
+#
+# ⚠️ A shallow clone has no submodules, so without USE_ALL_SYSTEM_LIBS the
+# configure step fails at `add_subdirectory(cpr)` on an empty directory -- which
+# reads like a missing dependency rather than a wrong flag.
+#
+# ⚠️ CMAKE_DISABLE_FIND_PACKAGE_jsoncpp is not about disabling jsoncpp; it is
+# about how elasticlient's FindJsonCpp module finds it. Given jsoncpp's CMake
+# package config, that module hands back the IMPORTED TARGET name `jsoncpp_lib`
+# -- and an imported target is directory-scoped, so by the time
+# target_link_libraries sees it in src/ it is just a string, and the link fails
+# with `cannot find -ljsoncpp_lib` while libjsoncpp.so sits in plain view.
+# Disabling the config-mode lookup makes the module fall back to find_library,
+# which yields /usr/lib/<triplet>/libjsoncpp.so -- an absolute path, which
+# always links.
+RUN git clone --depth 1 --branch ${ELASTICLIENT_TAG} https://github.com/seznam/elasticlient.git \
+ && cmake -S elasticlient -B elasticlient/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_SHARED_LIBS=ON -DBUILD_ELASTICLIENT_TESTS=OFF \
+      -DBUILD_ELASTICLIENT_EXAMPLE=OFF -DUSE_ALL_SYSTEM_LIBS=ON \
+      -DCMAKE_PREFIX_PATH=/usr/local \
+      -DCMAKE_DISABLE_FIND_PACKAGE_jsoncpp=ON \
+ && cmake --build elasticlient/build -j"$(nproc)" && cmake --install elasticlient/build \
+ && rm -rf elasticlient
+
+# --- redis-plus-plus -----------------------------------------------------------
+RUN git clone --depth 1 --branch ${REDISPP_TAG} https://github.com/sewenew/redis-plus-plus.git \
+ && cmake -S redis-plus-plus -B redis-plus-plus/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DREDIS_PLUS_PLUS_BUILD_TEST=OFF -DREDIS_PLUS_PLUS_CXX_STANDARD=17 \
+ && cmake --build redis-plus-plus/build -j"$(nproc)" && cmake --install redis-plus-plus/build \
+ && rm -rf redis-plus-plus
+
+# --- AMQP-CPP ------------------------------------------------------------------
+# LINUX_TCP on: the project drives it from a libev loop, which is that backend.
+RUN git clone --depth 1 --branch ${AMQPCPP_TAG} https://github.com/CopernicaMarketingSoftware/AMQP-CPP.git \
+ && cmake -S AMQP-CPP -B AMQP-CPP/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DAMQP-CPP_BUILD_SHARED=ON -DAMQP-CPP_LINUX_TCP=ON \
+ && cmake --build AMQP-CPP/build -j"$(nproc)" && cmake --install AMQP-CPP/build \
+ && rm -rf AMQP-CPP
+
+# --- etcd-cpp-apiv3 ------------------------------------------------------------
+RUN git clone --depth 1 --branch ${ETCD_TAG} https://github.com/etcd-cpp-apiv3/etcd-cpp-apiv3.git \
+ && cmake -S etcd-cpp-apiv3 -B etcd-cpp-apiv3/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DBUILD_ETCD_TESTS=OFF \
+ && cmake --build etcd-cpp-apiv3/build -j"$(nproc)" && cmake --install etcd-cpp-apiv3/build \
+ && rm -rf etcd-cpp-apiv3
+
+
+RUN ldconfig
+
+# ============================================================== stage: build
+FROM deps AS build
+
+WORKDIR /myim
+COPY . /myim
+
+# ⚠️ A separate build directory name from the developer's `build/`, so a stray
+# host build/ directory that slipped past .dockerignore cannot be picked up and
+# silently reused -- its CMakeCache.txt holds absolute host paths.
+# ⚠️ CMAKE_CXX_FLAGS carries jsoncpp's include directory, and the reason is a
+# host-only truth the source tree has been resting on. The project writes
+# `#include <json/json.h>`, which resolves on the development machine because
+# the hand-installed jsoncpp 1.8.4 put its headers in /usr/include/json --
+# owned by no package. The DISTRIBUTION package puts them in
+# /usr/include/jsoncpp/json, which is why it also ships a pkg-config file
+# saying `-I/usr/include/jsoncpp`. Asking pkg-config rather than hardcoding the
+# path keeps this correct if the layout changes again.
+RUN cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CXX_FLAGS="$(pkg-config --cflags jsoncpp)" \
+ && cmake --build /build -j"$(nproc)" --target \
+      file_server speech_server user_server friend_server \
+      message_server transmit_server gateway_server
+
+# Same DT_NEEDED walk as the host path, but run here, where dpkg and the
+# binaries agree about the architecture by construction.
+COPY deploy/collect-runtime.sh /usr/local/bin/collect-runtime.sh
+RUN chmod 0755 /usr/local/bin/collect-runtime.sh \
+ && /usr/local/bin/collect-runtime.sh /out \
+      /build/file_server /build/speech_server /build/user_server \
+      /build/friend_server /build/message_server /build/transmit_server \
+      /build/gateway_server
+
+# ★ The schema travels INSIDE the image, assembled by the same script the host
+# path uses, from the .sql files the ODB compiler just emitted. Two consequences
+# worth having:
+#
+#   it cannot disagree with the object model the binaries were compiled from --
+#   they came out of the same compiler run a few layers up;
+#
+#   and docker-compose.published.yml needs no .sql file from the repository. A
+#   one-shot container copies /im/sql into a volume that MySQL reads as its
+#   init directory, so somebody who has only the image and a compose file still
+#   gets the right tables.
+RUN BUILD_DIR=/build /myim/deploy/scripts/make-sql.sh \
+ && mkdir -p /out/sql \
+ && cp /myim/deploy/sql/00-database.sql /myim/deploy/sql/10-schema.sql /out/sql/
+
+# ============================================================ stage: runtime
+# Deliberately identical in shape to Dockerfile.runtime + Dockerfile.service:
+# a scratch Ubuntu, the packages the binaries actually need, the private
+# libraries under /im/lib, a non-root user, no shell wrapper.
+FROM ubuntu:${UBUNTU} AS runtime
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+COPY --from=build /out/runtime-packages.txt /tmp/runtime-packages.txt
+RUN apt-get update \
+ && xargs -a /tmp/runtime-packages.txt apt-get install -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* /tmp/runtime-packages.txt
+
+RUN mkdir -p /im/bin /im/lib /im/conf /im/data /im/logs /im/secrets \
+ && echo /im/lib > /etc/ld.so.conf.d/im.conf
+
+COPY --from=build /out/lib/ /im/lib/
+COPY --from=build /out/lib-aliases.txt /im/lib-aliases.txt
+COPY deploy/link-aliases.sh /usr/local/bin/link-aliases.sh
+
+# ldconfig indexes the private libraries; link-aliases.sh handles the names its
+# SONAME-keyed cache structurally cannot express. Both traps are documented in
+# link-aliases.sh and each one cost a rebuild to find.
+RUN chmod 0755 /usr/local/bin/link-aliases.sh \
+ && ldconfig \
+ && /usr/local/bin/link-aliases.sh /im/lib-aliases.txt \
+ && rm /im/lib-aliases.txt
+ENV LD_LIBRARY_PATH=/im/lib
+
+# ★ ALL SEVEN BINARIES IN ONE IMAGE -- so there is ONE tag to hand somebody,
+# which was the entire point of doing this.
+#
+# It is also smaller than the alternative. Seven separate images share a base
+# layer but carry their own ~180 MB on top: ~1.4 GB in a registry. One image
+# with seven binaries is ~950 MB, stored once, pulled once. docker-compose.yml
+# gives each service the same `image:` and a different `command:`.
+COPY --from=build /out/bin/ /im/bin/
+COPY --from=build /out/sql/ /im/sql/
+
+# uid 1000 to match the developer account that owns the bind-mounted conf and
+# log directories. The chown must happen in the image: Docker seeds a named
+# volume from the image directory it covers and copies its ownership along, so a
+# root-owned /im/data is a volume the service cannot write -- and that surfaces
+# on the first upload, not at startup.
+RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin im \
+ && chown -R im:im /im
+USER im
+WORKDIR /im
+
+LABEL org.opencontainers.image.source="https://github.com/Joeyjiang0217/ChatRoom"
+LABEL org.opencontainers.image.description="myim -- a C++ microservice IM backend. All seven services in one image; docker-compose.yml picks one per container."
+LABEL org.opencontainers.image.licenses="MIT"

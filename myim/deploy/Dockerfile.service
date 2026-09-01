@@ -1,0 +1,34 @@
+# One Dockerfile for all seven services.
+#
+# The reference ships seven near-identical dockerfiles, which is the same
+# problem as its twenty-eight copies of one HTTP handler: the copies agree until
+# they do not, and a fix applied to six of seven looks exactly like a fix
+# applied to seven. Nothing per-service here is worth a file of its own -- the
+# binary is the build context directory, and the command line lives in
+# docker-compose.yml, next to the ports and dependencies it belongs with.
+#
+# Build context is deploy/stage/<service>/, produced by scripts/stage.sh.
+FROM myim-runtime:22.04
+
+COPY bin/ /im/bin/
+COPY lib/ /im/lib/
+COPY lib-aliases.txt /im/lib-aliases.txt
+
+# ldconfig indexes the private libraries: /im/lib is already in ld.so.conf,
+# courtesy of the base image, and this is what makes the loader see what was
+# just copied into it. link-aliases.sh then handles the names ldconfig
+# structurally cannot -- see the comments in it, both traps cost a rebuild.
+RUN ldconfig \
+ && /usr/local/bin/link-aliases.sh /im/lib-aliases.txt \
+ && rm /im/lib-aliases.txt
+
+# The one lookup that can find a library by the name it was asked for rather
+# than by the SONAME written inside it.
+ENV LD_LIBRARY_PATH=/im/lib
+
+USER im
+
+# No ENTRYPOINT and no CMD on purpose. There is no port-waiting wrapper script
+# to run: ordering is handled by compose health checks, so a service's command
+# is the service, and it is written out in docker-compose.yml next to the ports
+# and dependencies it belongs with.

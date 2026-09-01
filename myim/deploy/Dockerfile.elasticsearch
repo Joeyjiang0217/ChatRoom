@@ -1,0 +1,32 @@
+# Elasticsearch, plus the one plugin the user service's index mapping cannot do
+# without.
+#
+# ★★ This file exists because of a bug that only containerisation could find.
+# The user index declares `nickname` and `description` as `text` analysed by
+# `ik_max_word` -- IK being the Chinese segmenter, and Chinese being the reason
+# a per-character or whitespace tokenizer is useless here. analysis-ik is a
+# PLUGIN. It was installed by hand on the development machine months ago, so
+# every test ever run against that machine passed, and nothing anywhere in the
+# repository recorded that the system depends on it.
+#
+# In a clean container the index creation fails with
+#
+#     Custom Analyzer [ik] failed to find tokenizer under name [ik_max_word]
+#
+# and -- this part is the good news -- the user service does exactly what it was
+# built to do: it starts anyway with indexing paused, writes every new account
+# into user_index_backlog, and retries the index every thirty seconds. Twenty
+# accounts went through the end-to-end suite, every one of them landed in the
+# backlog, and search was the only thing that did not work. That startup gate
+# was graded "Elasticsearch unreachable starts with indexing paused" on the
+# argument that an unsearchable account is better than no account; this is the
+# first time the argument was tested by an actual outage.
+#
+# ⚠️ The plugin version must equal the Elasticsearch version EXACTLY -- not the
+# minor, the patch. Which is why the tag here is 7.17.21 rather than the 7.17.18
+# the courseware uses: 7.17.21 is what the development machine runs, so it is
+# what the plugin available for the development machine matches.
+FROM elasticsearch:7.17.21
+
+RUN elasticsearch-plugin install --batch \
+    https://release.infinilabs.com/analysis-ik/stable/elasticsearch-analysis-ik-7.17.21.zip

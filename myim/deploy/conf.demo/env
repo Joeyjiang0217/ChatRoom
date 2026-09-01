@@ -1,0 +1,7 @@
+# Loaded by docker-compose.published.yml via --env-file. Demo values only.
+MYSQL_DATABASE=chat_im
+MYSQL_USER=chat_im
+MYSQL_PASSWORD=chat_im_demo_only
+MYSQL_ROOT_PASSWORD=root_demo_only
+RABBITMQ_DEFAULT_USER=chat_im
+RABBITMQ_DEFAULT_PASS=chat_im_demo_only

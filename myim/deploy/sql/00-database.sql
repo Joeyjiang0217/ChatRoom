@@ -1,0 +1,14 @@
+-- Runs before 10-schema.sql (the MySQL image executes
+-- /docker-entrypoint-initdb.d in file name order).
+--
+-- ⚠️ utf8mb4, not utf8. MySQL's `utf8` is an alias for utf8mb3 -- three bytes
+-- per character, which cannot hold an emoji. This is a chat system, so that is
+-- not a corner case. The reference's deployment config sets the connection
+-- charset to `utf8`, which fails at the CONNECTION level (errno 1366) even when
+-- the column itself is utf8mb4, so widening the column alone would not have
+-- saved it.
+--
+-- The database and the application user are created by the image from
+-- MYSQL_DATABASE / MYSQL_USER / MYSQL_PASSWORD in .env; this file only fixes
+-- the character set, because MYSQL_DATABASE creates it with the server default.
+ALTER DATABASE `chat_im` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;

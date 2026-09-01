@@ -1,0 +1,316 @@
+# The whole system: five pieces of middleware and seven services.
+#
+# ★ Three decisions shape this file, and all three are departures from the
+#   reference deployment.
+#
+# 1. NOTHING is published to the host except the gateway's two client ports.
+#    Containers reach each other by compose DNS -- `mysql`, `etcd`, `user` --
+#    which resolves inside this network and nowhere else. The reference
+#    publishes all twelve and then addresses them by the host's LAN IP, typed
+#    into every entrypoint line, so container-to-container traffic leaves the
+#    bridge, goes out to the host and comes back; moving the deployment means
+#    editing that address in eight places; and the stack cannot coexist with a
+#    natively installed MySQL or Redis on the same machine. Here it can, which
+#    is the point: development against the host's own middleware keeps working
+#    while this is up.
+#
+# 2. START ORDER IS A HEALTH CHECK, not a port scan. The reference mounts the
+#    host's /bin/nc into every container and runs an entrypoint wrapper that
+#    loops on `nc -z` -- which needs the host binary to be ABI-compatible with
+#    the image, and which answers "yes" the moment a port is open. MySQL opens
+#    3306 while it is still running its init scripts, and Elasticsearch answers
+#    on 9200 while its cluster status is still red. `condition: service_healthy`
+#    against a real readiness probe removes the wrapper script, the mounted
+#    binary, and the class of bug where a service starts against a database
+#    that does not have its tables yet.
+#
+# 3. EVERYTHING HAS A MEMORY LIMIT. The reference sets none, which is how
+#    Elasticsearch -- whose default heap is half of physical memory -- got this
+#    machine's OOM killer to take it out while it was installed natively.
+#
+# Bring up with deploy/scripts/up.sh, which stages the binaries and generates
+# the configs first. See README.md.
+
+# ⚠️ myim-dev, not myim. docker-compose.published.yml is `myim`, and a compose
+# project name is the namespace its VOLUMES live in -- two files sharing one
+# name share one mysql_data. That matters because the two stacks have different
+# credentials, and MySQL only executes its init scripts while the data directory
+# is EMPTY: point the published stack at a volume the dev stack created and
+# MYSQL_USER/MYSQL_PASSWORD are silently ignored, leaving a database whose only
+# account is the other stack's. Cost an unhealthy container to find. (The health
+# check earned its keep here -- `mysqladmin ping` would have called it ready.)
+name: myim-dev
+
+# ------------------------------------------------------------------ anchors
+x-service: &service
+  restart: unless-stopped
+  # ⚠️ Longer than Docker's 10s default on purpose. These services deregister
+  # from etcd, drain in-flight RPCs and close their MQ channels on SIGTERM, and
+  # brpc only does that because main() turns graceful_quit_on_sigterm on -- its
+  # default is off, which means SIGTERM kills the process outright. Being killed
+  # at the 10s mark would waste the ordered shutdown they do have.
+  stop_grace_period: 30s
+  mem_limit: 192m
+  networks: [im]
+  volumes:
+    - ./conf:/im/conf:ro
+    - ./logs:/im/logs
+
+services:
+
+  # ================================================================ middleware
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.9
+    restart: unless-stopped
+    networks: [im]
+    mem_limit: 128m
+    environment:
+      ETCD_NAME: etcd0
+      ETCD_DATA_DIR: /etcd-data
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      # ⚠️ NOT 0.0.0.0. This is the address etcd hands out to clients and peers
+      # as "where to reach me"; a wildcard is not an address anything can dial.
+      # The reference advertises 0.0.0.0 and gets away with it only because a
+      # single node never has to tell anyone else where it is.
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
+      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd:2380
+      ETCD_INITIAL_CLUSTER: etcd0=http://etcd:2380
+      ETCDCTL_API: "3"
+    volumes:
+      - etcd_data:/etcd-data
+    healthcheck:
+      # Exec form: this image has no shell to run a shell-form check in.
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  mysql:
+    image: mysql:8.0.39
+    restart: unless-stopped
+    networks: [im]
+    mem_limit: 512m
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      # 128 MB rather than the default, which is also 128 MB -- stated so that
+      # the number is a decision and not an accident, since mem_limit above is
+      # only 512 MB and the buffer pool is the one setting that would grow past
+      # it without asking.
+      - --innodb-buffer-pool-size=128M
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?run scripts/make-conf.sh first}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # ⚠️ Deliberately NOT `mysqladmin ping`. The image starts a temporary
+      # server to run the init scripts against, and that server answers ping --
+      # so a ping-based check reports healthy before the schema exists, and the
+      # services that waited for it start against an empty database. Logging in
+      # as the application user, to the application database, is true only after
+      # the init scripts have finished.
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u \"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" -e 'SELECT 1' \"$$MYSQL_DATABASE\" >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    networks: [im]
+    mem_limit: 128m
+    # Sessions live here, so losing the file on restart logs everyone out.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    restart: unless-stopped
+    networks: [im]
+    mem_limit: 512m
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      # ⚠️ NOT `rabbitmq-diagnostics ping`, which was the first thing here and
+      # was wrong for exactly the reason the MySQL check above is not a
+      # `mysqladmin ping`: it proves the Erlang node is alive, and says nothing
+      # about whether the AMQP listener on 5672 is accepting yet. It reports
+      # healthy several seconds early, the transmit and message services start
+      # against a broker that answers "Connection refused" to a declare, and
+      # the MQ wrapper treats a failed declare as fatal -- so they crash-loop
+      # instead of waiting. check_port_connectivity is the readiness question.
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 15s
+      retries: 18
+      start_period: 30s
+
+  elasticsearch:
+    # Built, not pulled: the user index needs the IK Chinese analyzer, which is
+    # a plugin and is not in any published image. See Dockerfile.elasticsearch --
+    # this was a live defect, not a precaution.
+    build: {context: ., dockerfile: Dockerfile.elasticsearch}
+    image: myim/elasticsearch:7.17.21
+    restart: unless-stopped
+    networks: [im]
+    # ★ The heap must be pinned. Elasticsearch 7 sizes it at half of PHYSICAL
+    # memory, which it reads from the host and not from this limit -- so on an
+    # 8 GB machine it would ask for 4 GB inside a container capped well below
+    # that and be killed. mem_limit is the ceiling; -Xmx is what stops it
+    # walking into the ceiling.
+    mem_limit: 1g
+    environment:
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - xpack.security.enabled=false
+      - bootstrap.memory_lock=false
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      # Green or yellow. A single-node cluster is yellow by definition -- every
+      # index has unassigned replicas, because there is no second node to put
+      # them on -- so waiting for green waits forever.
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ================================================================== services
+  #
+  # Every one of these gets its command written out here rather than baked into
+  # the image, so the flag file a service is started with is visible next to its
+  # ports and its dependencies instead of inside a layer.
+  #
+  # The health check is bash's /dev/tcp -- no netcat, no curl, nothing added to
+  # the image for it. What it proves is only that the RPC port is accepting
+  # connections; these are brpc servers that listen after their dependencies are
+  # wired up, so for ordering purposes that is the readiness signal there is.
+
+  file:
+    <<: *service
+    build: {context: ./stage/file, dockerfile: ../../Dockerfile.service}
+    image: myim/file:latest
+    command: ["/im/bin/file_server", "--flagfile=/im/conf/file.conf"]
+    volumes:
+      - ./conf:/im/conf:ro
+      - ./logs:/im/logs
+      - file_data:/im/data
+    depends_on:
+      etcd: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10002"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+  speech:
+    <<: *service
+    build: {context: ./stage/speech, dockerfile: ../../Dockerfile.service}
+    image: myim/speech:latest
+    command: ["/im/bin/speech_server", "--flagfile=/im/conf/speech.conf"]
+    volumes:
+      - ./conf:/im/conf:ro
+      - ./logs:/im/logs
+      # Read-only, and separate from conf, because it is the only credential in
+      # the stack that is not already in a conf file. Mounted, never COPYed: a
+      # secret written into an image layer stays in that layer even if a later
+      # one deletes it.
+      - ./secrets:/im/secrets:ro
+    depends_on:
+      etcd: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10001"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+  user:
+    <<: *service
+    build: {context: ./stage/user, dockerfile: ../../Dockerfile.service}
+    image: myim/user:latest
+    command: ["/im/bin/user_server", "--flagfile=/im/conf/user.conf"]
+    mem_limit: 256m
+    depends_on:
+      etcd: {condition: service_healthy}
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      elasticsearch: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10005"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+  message:
+    <<: *service
+    build: {context: ./stage/message, dockerfile: ../../Dockerfile.service}
+    image: myim/message:latest
+    command: ["/im/bin/message_server", "--flagfile=/im/conf/message.conf"]
+    mem_limit: 256m
+    depends_on:
+      etcd: {condition: service_healthy}
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      elasticsearch: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10003"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+  transmit:
+    <<: *service
+    build: {context: ./stage/transmit, dockerfile: ../../Dockerfile.service}
+    image: myim/transmit:latest
+    command: ["/im/bin/transmit_server", "--flagfile=/im/conf/transmit.conf"]
+    depends_on:
+      etcd: {condition: service_healthy}
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10004"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+  friend:
+    <<: *service
+    build: {context: ./stage/friend, dockerfile: ../../Dockerfile.service}
+    image: myim/friend:latest
+    command: ["/im/bin/friend_server", "--flagfile=/im/conf/friend.conf"]
+    mem_limit: 256m
+    depends_on:
+      etcd: {condition: service_healthy}
+      mysql: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10006"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+  gateway:
+    <<: *service
+    build: {context: ./stage/gateway, dockerfile: ../../Dockerfile.service}
+    image: myim/gateway:latest
+    command: ["/im/bin/gateway_server", "--flagfile=/im/conf/gateway.conf"]
+    mem_limit: 256m
+    # ★ The ONLY published ports in the stack, and the only ones a client is
+    # ever configured with.
+    ports:
+      - "9000:9000"   # HTTP
+      - "9001:9001"   # WebSocket
+    # etcd only, and deliberately not the six services behind it. The gateway
+    # has no startup gate by design: it is the one process every client depends
+    # on, so making it the last to come up -- and unable to come up while any
+    # one of six is down -- would be exactly backwards. A route whose service is
+    # missing answers 503; the other twenty-nine keep working.
+    depends_on:
+      etcd: {condition: service_healthy}
+    healthcheck: {test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000"], interval: 10s, timeout: 3s, retries: 6, start_period: 5s}
+
+networks:
+  im:
+    driver: bridge
+
+volumes:
+  etcd_data:
+  mysql_data:
+  redis_data:
+  rabbitmq_data:
+  es_data:
+  file_data:

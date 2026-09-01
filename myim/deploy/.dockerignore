@@ -1,0 +1,11 @@
+# The runtime base image is built with deploy/ as its context, and stage/ holds
+# ~800 MB of binaries that image does not want. Without this every build of the
+# base ships all of them to the daemon first.
+stage/
+conf/
+secrets/
+sql/
+scripts/
+!link-aliases.sh
+docker-compose.yml
+README.md
