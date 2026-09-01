@@ -179,6 +179,20 @@ message FriendAddProcessRsp {
     // an "accept" after a timeout and gets `agreed=false` learns that the
     // earlier attempt was a reject, instead of silently believing its retry won.
     bool   agreed     = 5;
+    // ★ Who sent the application, for the GATEWAY rather than for the client.
+    //
+    // The gateway pushes the outcome -- and, on acceptance, the new session --
+    // to the applicant over its WebSocket, which means it needs the applicant's
+    // user id to find that connection. It cannot derive one: the request
+    // identifies the application by `event_id`, and the session id in it belongs
+    // to the respondent.
+    //
+    // That is a direct cost of the fix above. The reference takes the applicant
+    // id from the client, so its gateway has one for free -- and so does any
+    // client that wants to settle somebody else's application. Returning the id
+    // the SERVER read, from a row the caller has already proven it owns, gives
+    // the gateway what it needs without giving the client a say in it.
+    string applicant_id = 6;
 }
 
 // ============================================================================

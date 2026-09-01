@@ -17,7 +17,8 @@ set(PROTO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/proto)
 set(GEN_DIR   ${CMAKE_CURRENT_BINARY_DIR}/generated)
 file(MAKE_DIRECTORY ${GEN_DIR})
 
-set(PROTO_FILES base.proto file.proto speech.proto message.proto user.proto transmit.proto friend.proto)
+set(PROTO_FILES base.proto file.proto speech.proto message.proto user.proto transmit.proto friend.proto
+                notify.proto gateway.proto)
 
 set(PROTO_SRCS "")
 set(PROTO_HDRS "")
@@ -181,6 +182,14 @@ set(MESSAGE_INC  ${CMAKE_CURRENT_SOURCE_DIR}/message/source)
 set(TRANSMIT_INC ${CMAKE_CURRENT_SOURCE_DIR}/transmit/source)
 set(USER_INC     ${CMAKE_CURRENT_SOURCE_DIR}/user/source)
 set(FRIEND_INC   ${CMAKE_CURRENT_SOURCE_DIR}/friend/source)
+set(GATEWAY_INC  ${CMAKE_CURRENT_SOURCE_DIR}/gateway/source)
+
+# The gateway is the only target that faces clients, so it is the only one that
+# needs a client-facing protocol stack: cpp-httplib (vendored, header-only) for
+# HTTP and websocketpp for the event socket. websocketpp runs on Boost.Asio,
+# hence boost_system.
+set(HTTPLIB_INC ${CMAKE_CURRENT_SOURCE_DIR}/third/include)
+set(WS_LIBS     boost_system pthread)
 # SHA-256 for the derived message id. OpenSSL is already pulled in by brpc; named
 # explicitly here so the transmit targets do not depend on that being true.
 set(CRYPTO_LIBS crypto)
@@ -452,4 +461,50 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/friend/test/friend_client.cc)
     target_include_directories(friend_client PRIVATE ${COMMON_INC} ${FRIEND_INC})
     target_link_libraries(friend_client PRIVATE myim_proto
         ${MYSQL_LIBS} ${BRPC_LIBS} ${ETCD_LIBS} ${GTEST_LIBS} ${LOG_LIBS})
+endif()
+
+# ---------------------------------------------------------- gateway service
+# ⚠️ The gateway breaks the shape every other target here has. It is NOT a brpc
+# server: it listens on two client-facing ports (HTTP and WebSocket) and is a
+# pure CLIENT of the six services behind it. So it links no brpc *server*
+# machinery it does not use, it never registers itself with etcd (nothing
+# discovers a gateway), and there is no Impl/Server/Builder triple -- there is no
+# generated service base class to implement.
+
+# Local unit tests: routing table, connection registry, notification assembly.
+# No HTTP, no WebSocket, no network.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gateway/test/unit_test.cc)
+    add_executable(gateway_unit_test gateway/test/unit_test.cc)
+    target_include_directories(gateway_unit_test PRIVATE ${COMMON_INC} ${GATEWAY_INC} ${HTTPLIB_INC})
+    target_link_libraries(gateway_unit_test PRIVATE myim_proto
+        ${BRPC_LIBS} ${GTEST_LIBS} ${LOG_LIBS} ${WS_LIBS})
+endif()
+
+# Integration test: the real gateway process in-process, with stub brpc servers
+# standing in for all six services. Exercises HTTP and WebSocket end to end
+# without needing MySQL, Redis, Elasticsearch or RabbitMQ.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gateway/test/direct_test.cc)
+    add_executable(gateway_direct_test gateway/test/direct_test.cc)
+    target_include_directories(gateway_direct_test PRIVATE ${COMMON_INC} ${GATEWAY_INC} ${HTTPLIB_INC})
+    target_link_libraries(gateway_direct_test PRIVATE myim_proto
+        ${BRPC_LIBS} ${ETCD_LIBS} ${GTEST_LIBS} ${LOG_LIBS} ${WS_LIBS})
+endif()
+
+# The gateway process itself.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gateway/source/gateway_server.cc)
+    add_executable(gateway_server gateway/source/gateway_server.cc)
+    target_include_directories(gateway_server PRIVATE ${COMMON_INC} ${GATEWAY_INC} ${HTTPLIB_INC})
+    target_link_libraries(gateway_server PRIVATE myim_proto
+        ${BRPC_LIBS} ${ETCD_LIBS} ${LOG_LIBS} ${WS_LIBS})
+endif()
+
+# End-to-end client: talks to a running gateway over real HTTP and a real
+# WebSocket, with the six services discovered through etcd. No ip address of any
+# service appears in it -- only the gateway's, because that is the one address a
+# client is supposed to know.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/gateway/test/gateway_client.cc)
+    add_executable(gateway_client gateway/test/gateway_client.cc)
+    target_include_directories(gateway_client PRIVATE ${COMMON_INC} ${GATEWAY_INC} ${HTTPLIB_INC})
+    target_link_libraries(gateway_client PRIVATE myim_proto
+        ${BRPC_LIBS} ${ETCD_LIBS} ${GTEST_LIBS} ${LOG_LIBS} ${WS_LIBS})
 endif()

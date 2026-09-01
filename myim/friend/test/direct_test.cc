@@ -540,6 +540,40 @@ TEST(FriendApply, RetryingAnAcceptAfterARejectReportsWhatWasActuallySettled) {
     EXPECT_EQ(g->store->isFriend(a.uid, b.uid), Tri::No);
 }
 
+TEST(FriendApply, SettlingReportsWhoApplied) {
+    // ★ The applicant id exists for the GATEWAY: it pushes the outcome, and on
+    // acceptance the new conversation, to the applicant over a WebSocket, and it
+    // has no other way to learn who that is -- the request names the application
+    // by event id, and its session id belongs to the respondent.
+    //
+    // Present on a reject as well as an accept (a refusal is notified too), and
+    // present on a repeat of a call that an earlier attempt already settled.
+    // Absent from a refusal, where the caller has proven nothing.
+    Actor a = makeActor("alice-who"), b = makeActor("bob-who"),
+          c = makeActor("carol-who");
+
+    const auto accepted = settleRequest(b, sendRequest(a, b.uid).event_id(), true);
+    ASSERT_TRUE(accepted.success()) << accepted.errmsg();
+    EXPECT_EQ(accepted.applicant_id(), a.uid);
+
+    Actor d = makeActor("dave-who");
+    const auto ev = sendRequest(d, b.uid).event_id();
+    const auto rejected = settleRequest(b, ev, false);
+    ASSERT_TRUE(rejected.success()) << rejected.errmsg();
+    EXPECT_EQ(rejected.applicant_id(), d.uid);
+    // ...and again, on the path that reports an earlier attempt's decision
+    EXPECT_EQ(settleRequest(b, ev, true).applicant_id(), d.uid);
+
+    // A stranger settling somebody else's application is refused, and learns
+    // nothing about it -- including who sent it.
+    const auto stolen = settleRequest(c, sendRequest(a, c.uid).event_id(), true);
+    ASSERT_TRUE(stolen.success());  // c IS the respondent here
+    Actor e = makeActor("erin-who");
+    const auto not_mine = settleRequest(c, sendRequest(a, e.uid).event_id(), true);
+    EXPECT_FALSE(not_mine.success());
+    EXPECT_TRUE(not_mine.applicant_id().empty());
+}
+
 TEST(FriendApply, RejectingLeavesNoRelationAndNoSession) {
     Actor a = makeActor("alice-rej"), b = makeActor("bob-rej");
     const auto add = sendRequest(a, b.uid);

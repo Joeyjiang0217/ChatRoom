@@ -1,0 +1,132 @@
+syntax = "proto3";
+package chat_im;
+import "base.proto";
+import "friend.proto";
+
+// ============================================================================
+//  What the gateway PUSHES to a client over its WebSocket.
+// ============================================================================
+//
+// Nothing here is ever REQUESTED. Every message in this file travels in one
+// direction only -- server to client -- and is produced by the gateway as a side
+// effect of somebody else's HTTP request having succeeded. No service other than
+// the gateway ever constructs one: the services that own the data return it to
+// the caller, and only the gateway knows which connection belongs to whom.
+//
+// ── ⚠️ Delivery is BEST EFFORT, and that is a contract, not an accident ────
+//
+// A notification is dropped, silently and permanently, when the recipient has no
+// live connection at that instant. There is no queue, no retry and no
+// acknowledgement. The design leans on the fact that every event here has a
+// PULL counterpart that is authoritative:
+//
+//   friend request arrived / settled -> GetPendingFriendEventList, GetFriendList
+//   new message                      -> GetRecentMsg / GetHistoryMsg
+//   new conversation                 -> GetChatSessionList
+//
+// So a client that reconnects must RESYNC through those RPCs rather than assume
+// it missed nothing. Two of the five events have no pull counterpart at all --
+// "you were removed as a friend" and "a group was created with you in it" are
+// only observable as the ABSENCE or PRESENCE of a row on the next pull. That is
+// a real gap and it is written down in notes/microservices/17-gateway-diff.md rather than papered
+// over here.
+//
+// ── Why this is a separate file from gateway.proto ────────────────────────
+//
+// gateway.proto describes the client's REQUEST surface: paths and the one
+// message the client sends up the socket. This file describes what comes back
+// down it. They change for different reasons -- a new HTTP route does not add an
+// event, and a new event does not add a route.
+
+// ★ No `optional` anywhere in this file: protoc here is 3.12.4, where proto3
+// `optional` is an experimental feature behind a flag (the reference's
+// notify.proto uses it and therefore needs that flag to build at all). Presence
+// is expressed with message-typed fields, which have it natively.
+
+enum NotifyType {
+    // 0 is a valid, meaningful value in proto3 -- it is what an unset field
+    // decodes to. Reserving it for "the sender did not set this" means an
+    // unknown event can never be mistaken for a real one.
+    NOTIFY_UNKNOWN            = 0;
+    FRIEND_ADD_APPLY          = 1;  // somebody wants to add you
+    FRIEND_ADD_PROCESS        = 2;  // your request was accepted or refused
+    FRIEND_REMOVE             = 3;  // somebody removed you
+    CHAT_SESSION_CREATE       = 4;  // you are in a new conversation
+    CHAT_MESSAGE              = 5;  // a new message in a conversation you are in
+}
+
+// Somebody applied to add the recipient.
+//
+// Carries the applicant's full profile rather than an id: the client renders a
+// name and an avatar, and making it fetch them would turn one push into a round
+// trip that can fail on its own.
+message NotifyFriendAddApply {
+    UserInfo applicant = 1;
+    // The id the recipient presents back to FriendAddProcess. Without it the
+    // client has to go and page through the pending list to find the event it
+    // was just told about.
+    string   event_id  = 2;
+}
+
+// The recipient's own application was settled by the other side.
+message NotifyFriendAddProcess {
+    bool     agreed     = 1;
+    UserInfo respondent = 2;  // who decided
+}
+
+// The recipient was removed as somebody's friend.
+//
+// ⚠️ Only the peer's id, deliberately. The recipient already holds that peer's
+// profile -- they were friends until a moment ago -- and fetching a profile in
+// order to announce that a relationship ended would make the announcement
+// depend on the user service being up.
+message NotifyFriendRemove {
+    string peer_id = 1;
+}
+
+// The recipient is a member of a conversation that has just come into being --
+// either a group somebody created, or the single chat that an accepted friend
+// request produces.
+//
+// The gateway fills `name` and `avatar_id` per RECIPIENT for a single chat,
+// because a one-to-one conversation is displayed as the OTHER person: the same
+// conversation is called "Bob" for Alice and "Alice" for Bob. Groups have one
+// name for everyone.
+message NotifyNewChatSession {
+    ChatSessionInfo chat_session_info = 1;
+}
+
+// A new message in a conversation the recipient belongs to.
+//
+// The whole message, not a "go and fetch it" ping. A ping would make every
+// delivered message cost a round trip against the storage service at exactly
+// the moment the system is busiest.
+message NotifyNewMessage {
+    MessageInfo message = 1;
+}
+
+// The envelope. One `oneof`, so exactly one payload is present and the type tag
+// cannot disagree with it -- both are set from the same place.
+message NotifyMessage {
+    NotifyType type = 1;
+
+    // When the gateway produced this, in milliseconds since the epoch. Not the
+    // event's own time (a message carries its own), but the push's: it is what
+    // lets a client tell a live event from one delivered late after a reconnect,
+    // and what makes a delivery lag visible in a log.
+    int64 sent_at_ms = 2;
+
+    // The request that caused this event, carried through from the HTTP request
+    // that triggered it. One id therefore spans the caller's request, every
+    // service it touched, and every push it produced -- which is the only way to
+    // answer "why did this user get this notification" from logs alone.
+    string request_id = 3;
+
+    oneof payload {
+        NotifyFriendAddApply   friend_add_apply   = 4;
+        NotifyFriendAddProcess friend_add_process = 5;
+        NotifyFriendRemove     friend_remove      = 6;
+        NotifyNewChatSession   new_chat_session   = 7;
+        NotifyNewMessage       new_message        = 8;
+    }
+}

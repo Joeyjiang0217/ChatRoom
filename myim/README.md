@@ -13,6 +13,7 @@ discovery — no caller anywhere contains a hardcoded address.
 | [`transmit/`](transmit/) | 10004 | authorizes a send, assembles the message, queues it | **none** |
 | [`user/`](user/) | 10005 | identity, authentication, profile and user search | MySQL + Redis + Elasticsearch |
 | [`friend/`](friend/) | 10006 | relationships, friend requests and the conversations they create | MySQL |
+| [`gateway/`](gateway/) | 9000 / 9001 | the only process clients talk to: HTTP in, WebSocket out | in memory |
 
 The set is an instructive one. `file` owns data and cannot be scaled by
 simply adding processes; `speech` owns nothing, yet cannot be scaled by adding
@@ -23,7 +24,10 @@ being theoretical; and `transmit` owns nothing at all, yet is the only service
 whose single RPC has a side effect — which turns out to decide almost everything
 about it; and `user` is the only service that holds identity, which makes it the
 one dependency every other service has and the only one where a bug is a
-security bug rather than a correctness bug.
+security bug rather than a correctness bug; and `gateway` is the only one that
+holds a client CONNECTION — the one kind of state that cannot be handed to
+another instance, and so the only thing here that stops the set being scaled by
+simply adding processes.
 
 ---
 
@@ -447,6 +451,80 @@ service reads.
 
 ---
 
+## gateway — the edge
+
+The only process a client connects to, and the only one that does not expose a
+brpc service: clients speak HTTP and WebSocket, everything behind it speaks brpc.
+Thirty HTTP routes forwarded to six services, and five kinds of event pushed back
+down a socket. It owns no data at all — and yet it is the only stateful process
+here, because it holds the connections.
+
+**Thirty routes, one implementation.** Parse the body, resolve the credential,
+overwrite the identity, forward, answer, push. Every route is those six steps, so
+they are written once and parameterised on the stub, the request and the
+response. The reference writes them out thirty times, and the copies differ:
+some check the session, some do not; most set no timeout. Repetition there is not
+a style problem, it is thirty independent chances to forget something that review
+cannot see.
+
+★ **Identity injection is decided at compile time.** Two conventions exist in
+these contracts — `user` and `friend` resolve a `session_id` themselves, while
+`message`, `transmit`, `file` and `speech` take a `user_id` the gateway has
+already resolved. Rather than a per-route table that can disagree with the
+`.proto`, the gateway sets whichever of the two fields the request type *has*,
+using `if constexpr`. A client-supplied value in either is overwritten on every
+authenticated route, and a route that forgets to do it cannot be written.
+
+★ **The credential is an HTTP header, not a body field.** `Authorization: Bearer
+<session_id>`. The reference puts it in the request message, which does not work
+uniformly — `GetRecentMsgReq` and `NewMessageReq` have no session field, because
+they were designed to be called by a gateway that had already resolved one — and
+which means a body cannot be logged or replayed without carrying a live
+credential with it.
+
+**HTTP status codes carry the class of failure; the body carries the business
+outcome.** 400 for a body that is not this route's message, 401 for a session
+problem, 413 over the limit, 503 for a service that could not be reached, and 200
+for everything the route actually ran — including "already friends". The
+reference answers 200 to all of them, so a client cannot implement "log in again"
+or "retry later" without matching error strings, and an operator cannot tell a
+broken deploy from a busy day without decoding bodies.
+
+★ **One connection per user, and the eviction ordering that follows.** A second
+socket authenticating as the same user closes the first, mirroring the user
+service, where a new login invalidates the previous session. The subtle part is
+the ordering: the evicted socket's close handler runs *after* the new binding
+exists, so unbinding by user id would unregister the live connection and the user
+would stop receiving anything while apparently connected. `unbind` removes a
+handle only if the user still points at it.
+
+★ **A socket does not refresh the session that authorised it.** A login session
+slides its expiry when it is *used*, and a WebSocket sitting there uses nothing.
+Every live connection's session is therefore re-resolved on a timer, which does
+two jobs with one call: it drops sockets whose session was revoked or expired,
+and it keeps an idle-but-connected user's session alive. Sockets that never
+authenticate at all are reaped on a shorter deadline — otherwise an
+unauthenticated connection costs nothing to open and is never reclaimed.
+
+**No startup gate, and this is the strongest case in the set for having none.**
+Six dependencies; refusing to start until all six are visible would make the
+gateway the last thing that can come up and the first thing one missing service
+takes down. A service that is not there yields 503 on the routes that need it
+while the rest keep working — which an end-to-end test asserts by simply not
+starting the speech service.
+
+**Notifications are best effort, by contract.** A recipient with no live socket
+is skipped: no queue, no retry, no acknowledgement. Every event has an
+authoritative pull counterpart, so a reconnecting client resyncs rather than
+assuming it missed nothing — except for two of the five, which is a real gap and
+is written down rather than papered over.
+
+⚠️ **The connection registry is why this process cannot be scaled by adding
+instances.** A notification can only be delivered by the instance holding the
+recipient's socket. Everything else here is stateless forwarding.
+
+---
+
 ## Layout
 
 ```
@@ -470,6 +548,18 @@ common/consume_result.hpp the three-state verdict, split out so policy code
                           needs no AMQP linkage
 common/breaker.hpp        circuit breaker with an injectable clock
 third/aip-cpp-sdk/        vendored third-party SDK (not my code)
+
+gateway/source/gateway_policy.hpp   pure rules: routes, status mapping, and WHO gets
+                                    told what when an event happens
+gateway/source/connection_registry.hpp  uid <-> socket, one connection per user
+gateway/source/gateway_upstream.hpp  ONE generic RPC call for all thirty routes,
+                                    plus compile-time identity injection
+gateway/source/notifier.hpp         the seam between "who to tell" and "write bytes"
+gateway/source/http_gateway.hpp     the thirty routes
+gateway/source/ws_gateway.hpp       handshake, eviction, session sweep, push
+gateway/source/gateway_server.{hpp,cc}  assembly and lifecycle (no etcd registration)
+gateway/test/                       unit / stubbed-services / real-client tiers
+third/include/httplib.h             vendored, header-only (not my code)
 
 friend/source/friend_policy.hpp     pure rules: pair key, member-list normalisation
 friend/source/friend_store.hpp      one class of OPERATIONS over four tables, one

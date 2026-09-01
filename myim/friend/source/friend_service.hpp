@@ -278,6 +278,7 @@ public:
         // What the application is settled to NOW, which after a retry may not be
         // what this call asked for.
         response->set_agreed(out.agreed);
+        response->set_applicant_id(out.applicant_id);
         if (out.agreed) response->set_chat_session_id(out.chat_session_id);
     }
 

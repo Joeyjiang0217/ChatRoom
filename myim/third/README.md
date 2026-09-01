@@ -46,3 +46,20 @@ painful, so every defect below is handled in the adapter layer
 5. **No `curl_global_init()` anywhere**, while libcurl < 7.84 is not thread-safe
    during implicit global initialization.
    → Worked around by calling it explicitly in `main()`.
+
+## cpp-httplib
+
+| | |
+|---|---|
+| Upstream | [`yhirose/cpp-httplib`](https://github.com/yhirose/cpp-httplib), version **0.46.0** |
+| License | MIT (copyright header left intact) |
+| Vendored on | 2026-08-31 |
+
+A single header, `include/httplib.h`, used by the gateway as its client-facing
+HTTP server. Vendored rather than installed because it is the only dependency in
+this project that ships as one file, and pinning it keeps the gateway's behaviour
+reproducible across machines.
+
+Kept **byte-identical to upstream**; every setting the gateway needs (payload
+limits, timeouts, thread count) is available through the `Server` API and is
+configured in `gateway/source/http_gateway.hpp` rather than by editing this file.

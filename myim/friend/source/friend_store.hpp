@@ -118,6 +118,11 @@ struct SettleOutcome {
     bool        already_settled = false;  // a previous attempt had settled it
     bool        agreed          = false;  // what it is settled to NOW
     std::string chat_session_id;          // present when agreed
+    // Who sent the application. Present whenever `authorized` is, including on
+    // a settled-by-an-earlier-attempt outcome: the caller learns it from the
+    // application row it just proved it owns, and it is the only place that
+    // identity is available -- the request carries an event id, not a user id.
+    std::string applicant_id;
 };
 
 struct GroupOutcome {
@@ -348,6 +353,7 @@ public:
                     out.authorized = true;
 
                     const std::string applicant = app->user_id();
+                    out.applicant_id = applicant;
                     if (app->status() != ApplyStatus::Pending) {
                         // A previous attempt won. Report what it decided rather
                         // than what this call asked for, so a client retrying an

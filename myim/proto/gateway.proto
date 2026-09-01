@@ -1,0 +1,219 @@
+syntax = "proto3";
+package chat_im;
+
+// ============================================================================
+//  The client-facing surface. This file is a SPECIFICATION, not a service.
+// ============================================================================
+//
+// The gateway is the only process in this system a client ever talks to, and it
+// is the only one that does not expose a brpc service: clients speak HTTP and
+// WebSocket, every other service speaks brpc. Translating between the two is
+// the gateway's job, so there is no `service {}` block here -- what this file
+// defines is the route table and the one message a client sends up its socket.
+//
+// ── Transport ─────────────────────────────────────────────────────────────
+//
+//   method        POST, for every route without exception, including reads.
+//                 The bodies are binary protobuf and some of them are large
+//                 (a file upload, an audio clip); a GET with a body is not
+//                 something every intermediary handles, and a query string
+//                 cannot carry protobuf without base64 inflating it by a third.
+//   content-type  application/x-protobuf
+//   credential    `Authorization: Bearer <login_session_id>`, on every route
+//                 that is not marked public below.
+//   body          exactly the request message named below, serialized
+//
+// ── ★ Why the credential is a HEADER and not a body field ─────────────────
+//
+// The reference carries the session id inside the request message. Three
+// reasons not to:
+//
+//   1. It does not work uniformly. `GetRecentMsgReq` and `NewMessageReq` have
+//      no session field at all -- they were designed to be called by the
+//      gateway, with a user id it had already resolved. Putting the credential
+//      in the body means either two different auth paths or two contract
+//      changes to services that are already built and tested.
+//   2. A credential is not part of the payload. In a header it can be stripped
+//      before a body is logged, captured or replayed into a bug report; in the
+//      body it travels with everything the body is used for.
+//   3. It is where every HTTP intermediary already looks. Rate limiting or
+//      terminating auth in front of this process needs no protobuf parser.
+//
+// Where a request message DOES have a `session_id` field, the gateway fills it
+// from the header before forwarding -- so the services behind it see exactly
+// what their contracts specify and nothing changes for them.
+//   response      exactly the response message named below, serialized --
+//                 ALWAYS, including on failure. A client therefore needs one
+//                 parser per route and never a second one for errors.
+//
+// ── ★ HTTP status codes carry the class of failure, the body carries the ──
+//    business outcome
+//
+//   200  the route ran. The body's `success` says whether the BUSINESS
+//        succeeded: "already friends" and "no such user" are 200s, because
+//        nothing went wrong at the protocol level.
+//   400  the body is not a valid instance of this route's request message
+//   401  the session is missing, malformed, expired or revoked
+//   404  no such route
+//   413  the body is larger than this gateway accepts
+//   503  a service this route needs could not be reached
+//
+//   The reference answers 200 to all of the above, which means an operator
+//   cannot tell a broken deploy from a busy day without decoding the bodies,
+//   and a client cannot implement "log in again" or "retry later" without
+//   string-matching an error message.
+//
+// ── ★ Authentication happens HERE, on every non-public route ──────────────
+//
+// The gateway resolves `session_id` to a user id through the user service
+// before it forwards anything. Two consequences worth being explicit about:
+//
+//   · The services BEHIND it resolve the session AGAIN (user and friend take a
+//     session_id of their own). That is not an oversight and not a cache miss:
+//     there is no service-to-service authentication in this system, so a
+//     business service that trusted a caller-supplied identity would be
+//     trusting anyone who can reach its port. The gateway's check is an EDGE
+//     check -- it keeps forged sessions off the internal network and puts a
+//     real user id in every access log -- and the service's check is the
+//     AUTHORITATIVE one.
+//   · It costs one extra AuthenticateSession per request on the routes whose
+//     downstream service resolves the session itself. The alternative -- letting
+//     those routes through unauthenticated because somebody else will check --
+//     buys back one Redis lookup and gives up both the log line and the edge.
+//     The real fix is a signed, self-verifying token so the edge needs no RPC
+//     at all; that is a change to the user service's contract and is NOT
+//     implemented (see notes/microservices/17-gateway-diff.md).
+//
+// ── ★ Where the user id goes, and why it differs per route ────────────────
+//
+// Two conventions exist in this system's contracts and the gateway speaks both:
+//
+//   `session_id` in the request   user and friend resolve it themselves. The
+//                                 gateway passes the client's session through
+//                                 untouched.
+//   `user_id` in the request      message, transmit, file and speech have no
+//                                 session concept at all. The gateway writes
+//                                 the id it resolved. A client-supplied value
+//                                 in this field is overwritten, never trusted.
+//
+// The split is not arbitrary: services that make AUTHORIZATION decisions about
+// their own data (may you read this conversation) need an identity they trust,
+// and getting one costs a round trip they would rather own than inherit.
+//
+// ============================================================================
+//  Route table
+// ============================================================================
+//
+//  PATH                                          REQUEST -> RESPONSE           AUTH
+//  ---------------------------------------------------------------------------
+//  user service
+//  /service/user/get_phone_verify_code  PhoneVerifyCodeReq -> Rsp             public
+//  /service/user/username_register      UserRegisterReq -> Rsp                public
+//  /service/user/username_login         UserLoginReq -> Rsp                   public
+//  /service/user/phone_register         PhoneRegisterReq -> Rsp               public
+//  /service/user/phone_login            PhoneLoginReq -> Rsp                  public
+//  /service/user/logout                 LogoutReq -> Rsp                      session
+//  /service/user/get_user_info          GetUserInfoReq -> Rsp                 session
+//  /service/user/set_avatar             SetUserAvatarReq -> Rsp               session
+//  /service/user/set_nickname           SetUserNicknameReq -> Rsp             session
+//  /service/user/set_description        SetUserDescriptionReq -> Rsp          session
+//  /service/user/set_phone              SetUserPhoneNumberReq -> Rsp          session
+//
+//  friend service
+//  /service/friend/get_friend_list          GetFriendListReq -> Rsp              session
+//  /service/friend/search_friend            FriendSearchReq -> Rsp               session
+//  /service/friend/remove_friend            FriendRemoveReq -> Rsp               session  + notify
+//  /service/friend/add_friend_apply         FriendAddReq -> Rsp                  session  + notify
+//  /service/friend/get_pending_friend_events GetPendingFriendEventListReq -> Rsp session
+//  /service/friend/add_friend_process       FriendAddProcessReq -> Rsp           session  + notify
+//  /service/friend/get_chat_session_list    GetChatSessionListReq -> Rsp         session
+//  /service/friend/create_chat_session      ChatSessionCreateReq -> Rsp          session  + notify
+//  /service/friend/get_chat_session_member  GetChatSessionMemberReq -> Rsp       session
+//
+//  message storage service
+//  /service/message_storage/get_history    GetHistoryMsgReq -> Rsp            user_id
+//  /service/message_storage/get_recent     GetRecentMsgReq -> Rsp             user_id
+//  /service/message_storage/search_history MsgSearchReq -> Rsp                user_id
+//
+//  message transmit service
+//  /service/message_transmit/new_message   NewMessageReq -> GetTransmitTargetRsp  user_id + notify
+//
+//  file service
+//  /service/file/prepare_upload    PrepareUploadReq -> Rsp                    user_id
+//  /service/file/put_single_file   PutSingleFileReq -> Rsp                    user_id
+//  /service/file/put_multi_file    PutMultiFileReq -> Rsp                     user_id
+//  /service/file/get_single_file   GetSingleFileReq -> Rsp                    user_id
+//  /service/file/get_multi_file    GetMultiFileReq -> Rsp                     user_id
+//
+//  speech service
+//  /service/speech/recognition     SpeechRecognitionReq -> Rsp                user_id
+//
+//  30 routes. Differences from the reference's table, and why:
+//
+//   + /service/user/logout                 the reference has no logout at all,
+//                                          which is half of why its "already
+//                                          logged in elsewhere" lockout is
+//                                          permanent (see notes/13-user.md)
+//   + /service/file/prepare_upload         this system's clients upload to the
+//                                          file service and send only the id
+//   - /service/user/get_random_verify_code no captcha in this system
+//   - /service/friend/get_friend_info      a friend's profile is a profile:
+//                                          /service/user/get_user_info answers
+//                                          it, and a second route returning the
+//                                          same bytes from a different service
+//                                          is a second thing to keep correct
+//
+// ============================================================================
+//  WebSocket
+// ============================================================================
+//
+//   endpoint   ws://<gateway>:<websocket_port>/     (a separate port from HTTP)
+//   direction  the client sends exactly ONE message, ever: ClientAuthReq.
+//              Everything after that flows server -> client (notify.proto).
+//
+// ── The handshake ─────────────────────────────────────────────────────────
+//
+//   1. client connects, then sends a serialized ClientAuthReq
+//   2. gateway resolves the session and answers ClientAuthRsp
+//   3. on success the connection is registered as that user's; on failure the
+//      gateway CLOSES it
+//
+// ★ The reference never answers. Its client cannot tell "authenticated" from
+// "the server has not got round to me yet" from "rejected and about to be
+// disconnected", so it has to guess when the socket is usable.
+//
+// ── ★ ONE connection per user ─────────────────────────────────────────────
+//
+// When a second connection authenticates as a user who already has one, the
+// OLDER connection is closed. That mirrors the user service, where a new login
+// evicts the previous session -- so the alternative is a socket whose credential
+// has already been revoked, sitting there receiving another device's messages.
+//
+// The cost is explicit: THIS SYSTEM DOES NOT SUPPORT MULTIPLE DEVICES. It is
+// also why the gateway must drop the sender from `target_id_list` when pushing
+// a new message -- with several devices per user it would have to push to the
+// sender's OTHER connections, which is a thing this model cannot express.
+//
+// ── Sessions do not last for ever, and a socket does not refresh them ─────
+//
+// A login session slides its own expiry when it is USED, and a WebSocket that
+// merely sits there uses nothing. The gateway therefore re-resolves every live
+// connection's session periodically, which does two jobs with one call: it
+// evicts connections whose session was revoked or expired, and it keeps the
+// session of an idle-but-connected user alive. The reference does neither, and
+// its close handler is the only thing that ever clears a login flag -- so a
+// gateway crash locks those users out for good.
+
+message ClientAuthReq {
+    string request_id = 1;
+    string session_id = 2;
+}
+
+message ClientAuthRsp {
+    string request_id = 1;
+    bool   success    = 2;
+    string errmsg     = 3;
+    // Echoed back so the client can confirm which account the socket belongs to
+    // without decoding its own session id. Empty on failure.
+    string user_id    = 4;
+}
