@@ -179,6 +179,21 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
   - 配套坑:`brpc::IsAskedToQuit()` 自己会用 `pthread_once` 装信号处理器,所以**不用 `RunUntilAskedToQuit()` 也能收到信号**;但它读的就是上面那个 flag,得在第一次调用**之前**设好。
   - 这个 bug 是**被测试逼出来的**:集成测试测「主动摘除应该比租约到期快」,结果测到 2275ms —— 数字卡在 3s TTL 底下,松一点的断言就放过去了。查日志发现桩进程**根本没打摘除日志**,才发现是被 SIGTERM 直接杀了,那个「offline 事件」其实是租约过期。修完 48ms。
 
+- ★★ (**部署 / 动态链接,2026-09-01 实测**)**`ldd | awk | cp` 收集运行时依赖会漏库** —— 课件 23 给的就是这一句。`ldd` 本质是 `LD_TRACE_LOADED_OBJECTS=1`,列的是**加载了哪些对象**、按**文件**去重;而依赖图要的是**名字**。`libcpr.so.1` 的 `DT_NEEDED` 是无版本号的 **`libcurl.so`**(dev 包的符号链接),其余都是 `libcurl.so.4` —— 两个名字在开发机上是同一个文件,所以 **`libcurl.so` 在 ldd 输出里一次都不出现**。运行时包只装 `libcurl.so.4`,于是干净容器里 user / message **启动即死**(`exit 127`)。
+  - 修法:用 `objdump -p` **递归走 `DT_NEEDED`,按名字去重**,不要解析 ldd。
+  - ⚠️ 配套坑一:给别名建的符号链接**必须是绝对路径**。`/im/lib/libcurl.so -> libcurl.so.4` 相对 `/im/lib` 解析,真库在 `/lib/x86_64-linux-gnu` → **悬空,报错和原报错一字不差**。
+  - ⚠️ 配套坑二:**`ldconfig` 救不了 —— ld.so.cache 按 SONAME 建索引。** ldconfig 打开 `/im/lib/libcurl.so`,读出 `SONAME=libcurl.so.4`,登记在**那个**名字下;别名在 cache 里**无法表达**(符号链接还是真拷贝都一样)。必须靠 `LD_LIBRARY_PATH` 按文件名搜目录。
+  - ⚠️ 配套坑三:**`dpkg -S` 要问多种路径形式。** dpkg 的文件库记 `/lib/x86_64-linux-gnu/libc.so.6`,而 `readlink -f` 给 `/usr/lib/...`(`/lib` 是符号链接)→ 只问解析后的路径会得到「没有包拥有 libc.so.6」,于是脚本**把宿主机的 libc 拷进镜像**。现象上的提示只是「私有库数量变多了」,在日志里长得像成功。
+- ★ (**容器就绪探测,2026-09-01 实测**)**「端口开了」≠「能用了」,而且这不是一条能套用的规则,是必须对每个依赖单独回答一次的问题。**
+  - MySQL 官方镜像先起一个**临时服务器**跑 `/docker-entrypoint-initdb.d` —— 那时 3306 已经开了,`mysqladmin ping` 也答应。探测要用「**应用账号登录应用库** `SELECT 1`」。
+  - ES 的 9200 开着但 cluster 可能还是 red;而**单节点集群按定义永远是 yellow**(副本无处安放),所以要收 `green|yellow`,等 green 会挂死。
+  - RabbitMQ 的 `rabbitmq-diagnostics ping` **只证明 Erlang 节点活着**,不证明 5672 在收 AMQP 连接。用 `check_port_connectivity`。⚠️ 踩过:transmit / message 起来 declare 拿到 `Connection refused`,而 MQ 封装把 declare 失败当致命 → **崩溃循环**。
+  - 自己的 brpc 服务:用 **bash 的 `/dev/tcp`**,不必往镜像里装 nc 或 curl。
+- ★ (**Elasticsearch 容器化,2026-09-01 实测**)**手装的插件是隐藏依赖。** 用户索引用 `ik_max_word`(IK 中文分词),而 `analysis-ik` 是插件,几个月前手装在开发机上,**仓库里没有任何文件记录过**。干净容器里报 `Custom Analyzer [ik] failed to find tokenizer under name [ik_max_word]`。**插件版本必须和 ES 版本相等到 patch 位。**
+  - ⚠️ 另一半:ES 容器还需要宿主机 `sysctl -w vm.max_map_count=262144`,课件没提。
+  - ⚠️ **`mem_limit` 和 `-Xmx` 两个都要设。** ES 7 按「**物理内存**的一半」自动取 heap —— 它读宿主机的内存,不是容器的 limit。只设 limit 依然会被 OOM 杀。
+- (**Docker 命名卷,2026-09-01 实测**)Docker 用**镜像里那个目录**初始化命名卷,**并继承它的属主**。所以容器跑非 root 用户时,`chown` 必须在 **Dockerfile 里**做;镜像里 `/im/data` 是 root 的 → 服务写不了数据卷,而**错误在第一次写入时才出现,不是启动时**。
+
 ---
 
 ## 五、笔记规范
@@ -280,7 +295,20 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 
 **已完成复习**:1 gflags / 2 gtest / 3 spdlog / 4 etcd / 5 brpc / 6 ES / 7 cpp-httplib / 8 websocketpp / 9 Redis / 10 ODB / 11 RabbitMQ / 12 **FileServer(第一个完整微服务,五角度模板)** / 15 **MessageStoreServer** / 16 **TransmiteServer(2026-08-04,第一个「先复习、实现留后」的服务)** / 18 **SpeechServer(2026-07-28,第一个「依赖外部付费 API」的服务)**;另有 13 短信、14 语音识别已讲解但未出笔记。
 
+⚠️ **13 User / 14 Friend / 17 Gateway 是「先实现、复习留后」** —— 差异笔记都写了,五角度笔记只有 13、14 有,**17 号还欠着**。19 号(部署)不是微服务,按约定不写五角度笔记。
+
 **已完成实现**:`myim/` FileServer(2026-07-26)—— 9 + 20 + 12 项测试全绿;`myim/` SpeechServer(2026-07-28)—— 51 项测试全绿;`myim/` **MessageStoreServer(2026-08-01,2026-08-04 复审补 3 处)—— 41 + 33 + 8 = 82 项全绿**,另有 ASan 关停验证;`myim/` **TransmitServer(2026-08-04)—— 18(单测)+ 11(直连集成)+ 8(端到端)= 37 项全绿**。第一个 **MQ 生产者**,也是第一个「测试必须自己起消费者才能验证产出」的服务。
+
+**★ 七个服务已全部实现,加上部署 —— `myim/` 现在是一个能一条命令起来的完整系统。** 后面三个是 2026-08 之后补的:
+
+| 服务 | 完成 | 测试 | 这个服务第一次带来的东西 |
+|---|---|---|---|
+| `myim/user` | 2026-08 | 36 + 37 + 9 = **82** + 契约交接检查 | 唯一持有身份的服务;PBKDF2、会话、三档启动门禁 |
+| `myim/friend` | 2026-08 | 24 + 38 + 7 = **69** | 第一个有两个被调方的服务;`pair_key` 把「一对好友一个会话」变成数据库不变量 |
+| `myim/gateway` | 2026-09-01 提交 | 22 + 38 + 13 = **73** | 唯一对外、唯一有状态的进程;30 条路由一个泛型实现;身份注入在编译期 |
+| **`myim/deploy`** | **2026-09-01** | 12 容器全 healthy + **13 项端到端对着容器全绿** | 12 个容器一条命令;**查出 3 个只有从零重建环境才暴露的缺陷**(见「已知的坑」新增 4 条 + [`19-deploy-diff.md`](notes/microservices/19-deploy-diff.md)) |
+
+★ **部署那一步的教训值得单独记住:做完一个服务不等于审完它,而「把环境从零重建一遍」是和「设计它的调用方」并列的第二个最好的复审时机。** 开发机上跑了几个月的绿色测试,一个都没抓到那三个缺陷。
 
 **待办(按顺序)**:
 
@@ -290,8 +318,11 @@ proto 是否自包含、要不要 DB/表怎么设计、存储布局、失败语�
 2. ~~写 MessageServer 的两份笔记~~ —— 完成
 3. ~~复习 TransmiteServer + 写 `notes/16-transmite.md`~~ —— 2026-08-04 完成(五角度 + A1 深挖 + `receipt-spec.md` 评审)
 4. ~~实现 `myim/transmit`~~ —— 2026-08-04 完成(Phase 0–6 全部走完)
-5. 英文简历项目段 + `myim/README.md` 升级成项目级(现在标题还是单服务的 "File Storage Microservice")
-6. 进入 **user** 服务(深挖模式)—— 等课件
+5. ~~实现 `myim/user` / `myim/friend` / `myim/gateway`~~ —— 2026-08 至 2026-09-01 完成
+6. ~~部署(课件 23)~~ —— 2026-09-01 完成,Phase 0–6 全部走完
+7. **英文简历项目段 + `myim/README.md` 升级成项目级** —— 唯一还没做的一件事。★ 现在有材料了:七个服务 + 一条命令起来的 12 容器 stack、总计 400+ 项测试
+8. 补 `notes/17-gateway.md`(网关的五角度笔记,当时「先实现、复习留后」欠下的)
+9. ⬜ 可选:让镜像**可从零复现**(多阶段构建)。现在二进制在宿主机构建、`ldd` 收依赖,换台机器就无从下手 —— 也是 arm64(Mac)跑不起来的根本原因。见 [`19-deploy-diff.md`](notes/microservices/19-deploy-diff.md) §七.2
 
 **实现 message 时新做出来、笔记里要写的东西**(都是自己写的、跑过测试的,不是分析出来的):
 

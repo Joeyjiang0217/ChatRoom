@@ -41,3 +41,4 @@
 | 16 | TransmitServer | ✅ [`../16-transmite.md`](../16-transmite.md)(独立成篇,含 A1 深挖) | ✅ [`16-transmit-diff.md`](16-transmit-diff.md) | ✅ `myim/transmit` 已实现,**37 项测试全绿**(项目第一个 MQ 生产者) |
 | 17 | GatewayServer | ⬜ **待复习**(先实现、复习留后) | ✅ [`17-gateway-diff.md`](17-gateway-diff.md) | ✅ `myim/gateway` 已实现,**73 项测试全绿**(22 单测 + 38 集成 + 13 端到端) |
 | **18** | **SpeechServer** | ✅ [`../18-speech.md`](../18-speech.md) | ✅ [`18-speech-diff.md`](18-speech-diff.md) | ✅ `myim/` 已实现,51 项测试全绿(零上游调用) |
+| **19** | **后台服务部署** | — *(不是微服务,无五角度笔记)* | ✅ [`19-deploy-diff.md`](19-deploy-diff.md) | ✅ `myim/deploy/` 12 个容器全 healthy,**13 项端到端对着容器全绿** |
