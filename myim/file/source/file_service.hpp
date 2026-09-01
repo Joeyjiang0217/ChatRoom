@@ -33,6 +33,64 @@ public:
     }
     ~FileServiceImpl() {}
 
+    // --------------------------------------------------- reserve an upload id
+    // ★ This RPC was declared in file.proto and routed by the gateway
+    // (/service/file/prepare_upload) but never implemented, so brpc answered
+    // "[E2001] Method PrepareUpload() not implemented." to every call, the
+    // gateway classified that as a transport failure, and the route returned a
+    // permanent 503. It is the oldest service here and the route was added with
+    // the gateway; nothing failed loudly enough for anyone to notice, because
+    // the integration tier tests it against a stub that implements everything.
+    //
+    // Two jobs, and it is deliberately STATELESS -- it writes nothing and
+    // reserves nothing on disk:
+    //
+    //   1. Refuse an oversized upload BEFORE the caller spends the bandwidth.
+    //      The check is against the same kMaxFileSize the write path enforces,
+    //      so a declared size that passes here cannot be rejected there for
+    //      size. (The write path still checks the ACTUAL bytes: the declared
+    //      size is untrusted input, and this is a courtesy, not a gate.)
+    //
+    //   2. Hand out the id the caller will upload under, which is what makes a
+    //      retry idempotent -- a resend writes the same path and the file
+    //      exists once. Without a pre-allocated id, a retry after a lost
+    //      response stores the same bytes twice under two ids.
+    //
+    // Statelessness is the point of (2), not a shortcut around it: the id is
+    // just a name, and _saveOne validates any id it is given before touching a
+    // path, so an unused reservation costs nothing and a forged one buys
+    // nothing.
+    void PrepareUpload(google::protobuf::RpcController *,
+                       const ::chat_im::PrepareUploadReq *request,
+                       ::chat_im::PrepareUploadRsp *response,
+                       ::google::protobuf::Closure *done) override {
+        brpc::ClosureGuard rpc_guard(done);  // RAII: every return path replies
+        response->set_request_id(request->request_id());
+
+        const int64_t declared = request->file_size();
+        if (declared <= 0) {
+            LOG_ERROR("{} prepare-upload rejected: declared size {} is not positive",
+                      request->request_id(), declared);
+            response->set_success(false);
+            response->set_errmsg("declared file size must be positive");
+            return;
+        }
+        if (declared > kMaxFileSize) {
+            LOG_ERROR("{} prepare-upload rejected: declared size {} exceeds the limit {}",
+                      request->request_id(), declared, kMaxFileSize);
+            response->set_success(false);
+            response->set_errmsg("file exceeds the size limit of " +
+                                 std::to_string(kMaxFileSize) + " bytes");
+            return;
+        }
+
+        const std::string fid = uuid();
+        response->set_success(true);
+        response->set_file_id(fid);
+        LOG_DEBUG("{} prepare-upload issued id {} for {} bytes", request->request_id(), fid,
+                  declared);
+    }
+
     // ------------------------------------------------------- upload one file
     void PutSingleFile(google::protobuf::RpcController *,
                        const ::chat_im::PutSingleFileReq *request,
@@ -167,9 +225,26 @@ private:
             errmsg = "file exceeds the size limit of " + std::to_string(kMaxFileSize) + " bytes";
             return false;
         }
-        // The filename (= file_id) is generated server side, so the caller can
-        // never influence the on-disk path and traversal cannot occur.
-        const std::string fid = uuid();
+        // ★ The id may come from the caller now -- PrepareUpload hands one out
+        // precisely so that a retried upload lands on the same path and the
+        // file exists once instead of twice. Empty still means "generate one",
+        // which is what keeps single-shot uploads working unchanged.
+        //
+        // ⚠️ A caller-supplied id is interpolated into a filesystem path, so it
+        // is exactly as dangerous as the one on the download path and gets
+        // exactly the same treatment: validFileId is an ALLOW-list (fixed
+        // length, dashes at fixed offsets, lowercase hex elsewhere), which
+        // keeps '/', '.' and '\\' out by construction rather than by
+        // blacklisting "..". Anything else is refused before a path is built.
+        std::string fid;
+        if (in.file_id().empty()) {
+            fid = uuid();
+        } else if (validFileId(in.file_id())) {
+            fid = in.file_id();
+        } else {
+            errmsg = "malformed file id";
+            return false;
+        }
         if (makeDirs(_dirOf(fid)) == false) {
             errmsg = "failed to create storage directory";
             return false;
