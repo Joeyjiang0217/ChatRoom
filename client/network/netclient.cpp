@@ -616,7 +616,7 @@ void NetClient::changeNickname(const QString &loginSessionId, const QString &nic
         auto pbResp = this->handleHttpResponse<chat_im::SetUserNicknameRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[set nickname] failed, reason=" << reason;
-            emit dataCenter->operationFailed("修改昵称失败: " + reason);
+            emit dataCenter->operationFailed(tr("修改昵称失败: ") + reason);
             return;
         }
         (void)pbResp;
@@ -641,7 +641,7 @@ void NetClient::changeDescription(const QString &loginSessionId, const QString &
         auto pbResp = this->handleHttpResponse<chat_im::SetUserDescriptionRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[set description] failed, reason=" << reason;
-            emit dataCenter->operationFailed("修改签名失败: " + reason);
+            emit dataCenter->operationFailed(tr("修改签名失败: ") + reason);
             return;
         }
         (void)pbResp;
@@ -697,7 +697,7 @@ void NetClient::changePhone(const QString &loginSessionId, const QString &phone,
         auto pbResp = this->handleHttpResponse<chat_im::SetUserPhoneNumberRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[set phone] failed, reason=" << reason;
-            emit dataCenter->operationFailed("修改手机号失败: " + reason);
+            emit dataCenter->operationFailed(tr("修改手机号失败: ") + reason);
             return;
         }
         (void)pbResp;
@@ -714,7 +714,7 @@ void NetClient::changeAvatar(const QString &loginSessionId, const QByteArray &av
     uploadFile(loginSessionId, "avatar.png", avatar, [=](bool ok, const QString& fileId, const QString& reason) {
         if (!ok) {
             LOG() << "[set avatar] upload failed, reason=" << reason;
-            emit dataCenter->operationFailed("修改头像失败: " + reason);
+            emit dataCenter->operationFailed(tr("修改头像失败: ") + reason);
             return;
         }
 
@@ -730,7 +730,7 @@ void NetClient::changeAvatar(const QString &loginSessionId, const QByteArray &av
             auto pbResp = this->handleHttpResponse<chat_im::SetUserAvatarRsp>(resp, &ok2, &reason2);
             if (!ok2) {
                 LOG() << "[set avatar] set_avatar failed, reason=" << reason2;
-                emit dataCenter->operationFailed("修改头像失败: " + reason2);
+                emit dataCenter->operationFailed(tr("修改头像失败: ") + reason2);
                 return;
             }
             (void)pbResp;
@@ -905,7 +905,7 @@ void NetClient::fetchFriendListPage(const QString &loginSessionId, bool hasCurso
         auto resp = this->handleHttpResponse<chat_im::GetFriendListRsp>(httpResp, &ok, &reason);
         if (!ok) {
             LOG() << "[friend list] failed, reason=" << reason;
-            emit dataCenter->operationFailed("获取好友列表失败: " + reason);
+            emit dataCenter->operationFailed(tr("获取好友列表失败: ") + reason);
             return;
         }
 
@@ -933,7 +933,7 @@ void NetClient::fetchFriendListPage(const QString &loginSessionId, bool hasCurso
             if (*partial) {
                 // partial means "the ids arrived, but the decorations could not be fetched".
                 // Render them anyway, but say something is missing -- do not discard the page as an error.
-                emit dataCenter->partialData("好友列表加载不完整, 部分资料暂时取不到");
+                emit dataCenter->partialData(tr("好友列表加载不完整, 部分资料暂时取不到"));
             }
             LOG() << "[friend list] done, " << acc->size() << " friends, partial=" << *partial;
         });
@@ -966,7 +966,7 @@ void NetClient::fetchChatSessionListPage(const QString &loginSessionId, bool has
         auto resp = this->handleHttpResponse<chat_im::GetChatSessionListRsp>(httpResp, &ok, &reason);
         if (!ok) {
             LOG() << "[session list] failed, reason=" << reason;
-            emit dataCenter->operationFailed("获取会话列表失败: " + reason);
+            emit dataCenter->operationFailed(tr("获取会话列表失败: ") + reason);
             return;
         }
 
@@ -998,7 +998,7 @@ void NetClient::fetchChatSessionListPage(const QString &loginSessionId, bool has
                 //   "last message" is either genuinely empty, or the backend could not fetch the preview.
                 //   Only partial tells them apart, so a client that ignores it renders a busy
                 //   conversation as "no messages yet" during an outage.
-                emit dataCenter->partialData("会话列表加载不完整, 部分消息预览暂时取不到");
+                emit dataCenter->partialData(tr("会话列表加载不完整, 部分消息预览暂时取不到"));
             }
             LOG() << "[session list] done, " << acc->size() << " sessions, partial=" << *partial;
         });
@@ -1031,7 +1031,7 @@ void NetClient::fetchApplyListPage(const QString &loginSessionId, bool hasCursor
         auto resp = this->handleHttpResponse<chat_im::GetPendingFriendEventListRsp>(httpResp, &ok, &reason);
         if (!ok) {
             LOG() << "[pending applies] failed, reason=" << reason;
-            emit dataCenter->operationFailed("获取好友申请列表失败: " + reason);
+            emit dataCenter->operationFailed(tr("获取好友申请列表失败: ") + reason);
             return;
         }
 
@@ -1087,7 +1087,7 @@ void NetClient::fetchMemberListPage(const QString &loginSessionId, const QString
         auto resp = this->handleHttpResponse<chat_im::GetChatSessionMemberRsp>(httpResp, &ok, &reason);
         if (!ok) {
             LOG() << "[session members] failed, reason=" << reason;
-            emit dataCenter->operationFailed("获取会话成员失败: " + reason);
+            emit dataCenter->operationFailed(tr("获取会话成员失败: ") + reason);
             return;
         }
 
@@ -1131,7 +1131,7 @@ void NetClient::createGroupChatSession(const QString &loginSessionId, const QStr
         auto pbResp = this->handleHttpResponse<chat_im::ChatSessionCreateRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[create group] failed, reason=" << reason;
-            emit dataCenter->operationFailed("创建群聊失败: " + reason);
+            emit dataCenter->operationFailed(tr("创建群聊失败: ") + reason);
             return;
         }
         (void)pbResp;
@@ -1158,7 +1158,7 @@ void NetClient::deleteFriend(const QString &loginSessionId, const QString &userI
         auto pbResp = this->handleHttpResponse<chat_im::FriendRemoveRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[remove friend] failed, reason=" << reason;
-            emit dataCenter->operationFailed("删除好友失败: " + reason);
+            emit dataCenter->operationFailed(tr("删除好友失败: ") + reason);
             return;
         }
         (void)pbResp;
@@ -1214,7 +1214,7 @@ void NetClient::acceptFriendApply(const QString &loginSessionId, const QString &
         auto pbResp = this->handleHttpResponse<chat_im::FriendAddProcessRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[accept apply] failed, reason=" << reason;
-            emit dataCenter->operationFailed("同意好友申请失败: " + reason);
+            emit dataCenter->operationFailed(tr("同意好友申请失败: ") + reason);
             return;
         }
 
@@ -1258,7 +1258,7 @@ void NetClient::rejectFriendApply(const QString &loginSessionId, const QString &
         auto pbResp = this->handleHttpResponse<chat_im::FriendAddProcessRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[reject apply] failed, reason=" << reason;
-            emit dataCenter->operationFailed("拒绝好友申请失败: " + reason);
+            emit dataCenter->operationFailed(tr("拒绝好友申请失败: ") + reason);
             return;
         }
         (void)pbResp;
@@ -1284,7 +1284,7 @@ void NetClient::searchUser(const QString &loginSessionId, const QString &searchK
         auto pbResp = this->handleHttpResponse<chat_im::FriendSearchRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[search user] failed, reason=" << reason;
-            emit dataCenter->operationFailed("搜索用户失败: " + reason);
+            emit dataCenter->operationFailed(tr("搜索用户失败: ") + reason);
             return;
         }
 
@@ -1323,7 +1323,7 @@ void NetClient::getRecentMessageList(const QString &loginSessionId, const QStrin
         auto pbResp = this->handleHttpResponse<chat_im::GetRecentMsgRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[recent msgs] failed, reason=" << reason;
-            emit dataCenter->operationFailed("获取消息失败: " + reason);
+            emit dataCenter->operationFailed(tr("获取消息失败: ") + reason);
             return;
         }
 
@@ -1371,7 +1371,7 @@ void NetClient::sendMessage(const QString &loginSessionId, const QString &chatSe
     uploadFile(loginSessionId, fileName, content, [=](bool ok, const QString& fileId, const QString& reason) {
         if (!ok) {
             LOG() << "[send msg] file upload failed, message not sent. reason=" << reason;
-            emit dataCenter->operationFailed("文件上传失败, 消息没有发出去: " + reason);
+            emit dataCenter->operationFailed(tr("文件上传失败, 消息没有发出去: ") + reason);
             return;
         }
         this->postNewMessage(loginSessionId, chatSessionId, messageType, content, extraInfo, fileId, clientMsgId);
@@ -1436,7 +1436,7 @@ void NetClient::postNewMessage(const QString &loginSessionId, const QString &cha
         auto pbResp = this->handleHttpResponse<chat_im::GetTransmitTargetRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[send msg] failed, reason=" << reason;
-            emit dataCenter->operationFailed("消息发送失败: " + reason);
+            emit dataCenter->operationFailed(tr("消息发送失败: ") + reason);
             return;
         }
 
@@ -1498,7 +1498,7 @@ void NetClient::searchMessage(const QString &loginSessionId, const QString &chat
         auto pbResp = this->handleHttpResponse<chat_im::MsgSearchRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[search history] failed, reason=" << reason;
-            emit dataCenter->operationFailed("搜索历史消息失败: " + reason);
+            emit dataCenter->operationFailed(tr("搜索历史消息失败: ") + reason);
             return;
         }
 
@@ -1535,7 +1535,7 @@ void NetClient::searchMessageByTime(const QString &loginSessionId, const QString
         auto pbResp = this->handleHttpResponse<chat_im::GetHistoryMsgRsp>(resp, &ok, &reason);
         if (!ok) {
             LOG() << "[history by time] failed, reason=" << reason;
-            emit dataCenter->operationFailed("查询历史消息失败: " + reason);
+            emit dataCenter->operationFailed(tr("查询历史消息失败: ") + reason);
             return;
         }
 

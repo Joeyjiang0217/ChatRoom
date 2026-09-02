@@ -104,7 +104,7 @@ public:
         // 1. No response at all (unreachable / timed out); there is no body to decode
         if (status == HttpStatus::NetworkError) {
             *ok = false;
-            *reason = QString("网络请求失败: %1").arg(httpResp->errorString());
+            *reason = tr("网络请求失败: %1").arg(httpResp->errorString());
             httpResp->deleteLater();
             return std::shared_ptr<T>();
         }
@@ -112,7 +112,7 @@ public:
         // 2. 404 -- no such route, so the body is not a response message
         if (status == HttpStatus::NotFound) {
             *ok = false;
-            *reason = "服务器上没有这个接口(404), 请检查客户端和网关的版本是否一致";
+            *reason = tr("服务器上没有这个接口(404), 请检查客户端和网关的版本是否一致");
             httpResp->deleteLater();
             return std::shared_ptr<T>();
         }
@@ -124,14 +124,14 @@ public:
         std::shared_ptr<T> respObj = std::make_shared<T>();
         if (!respObj->deserialize(&serializer, respBody)) {
             *ok = false;
-            *reason = QString("响应解析失败(HTTP %1), 收到 %2 字节").arg(rawStatus).arg(respBody.size());
+            *reason = tr("响应解析失败(HTTP %1), 收到 %2 字节").arg(rawStatus).arg(respBody.size());
             return std::shared_ptr<T>();
         }
 
         // 4. Session is gone. This one has to return to the login screen.
         if (status == HttpStatus::Unauthorized) {
             *ok = false;
-            *reason = respObj->errmsg().isEmpty() ? QString("登录状态已失效, 请重新登录") : respObj->errmsg();
+            *reason = respObj->errmsg().isEmpty() ? tr("登录状态已失效, 请重新登录") : respObj->errmsg();
             notifySessionExpired();
             return std::shared_ptr<T>();
         }
@@ -141,10 +141,10 @@ public:
             *ok = false;
             QString hint;
             switch (status) {
-            case HttpStatus::BadRequest:  hint = "请求格式不对(400)"; break;
-            case HttpStatus::TooLarge:    hint = "内容太大, 超过 16MB 上限(413)"; break;
-            case HttpStatus::Unavailable: hint = "服务暂时不可用, 请稍后重试(503)"; break;
-            default:                      hint = QString("意外的状态码 %1").arg(rawStatus); break;
+            case HttpStatus::BadRequest:  hint = tr("请求格式不对(400)"); break;
+            case HttpStatus::TooLarge:    hint = tr("内容太大, 超过 16MB 上限(413)"); break;
+            case HttpStatus::Unavailable: hint = tr("服务暂时不可用, 请稍后重试(503)"); break;
+            default:                      hint = tr("意外的状态码 %1").arg(rawStatus); break;
             }
             *reason = respObj->errmsg().isEmpty() ? hint : QString("%1: %2").arg(hint, respObj->errmsg());
             return std::shared_ptr<T>();

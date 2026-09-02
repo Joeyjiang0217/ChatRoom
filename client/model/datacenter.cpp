@@ -819,7 +819,7 @@ bool DataCenter::completeUserInfo(UserInfo &user)
     // Genuinely unknown locally. Fall back to a name derived from the id rather than
     // leaving it blank -- part of an id reads better than an unsigned message.
     if (user.nickname.isEmpty()) {
-        user.nickname = "用户 " + user.userId.left(8);
+        user.nickname = tr("用户 ") + user.userId.left(8);
     }
     return false;
 }

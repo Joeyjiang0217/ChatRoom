@@ -1,0 +1,72 @@
+# Gateway configuration.
+#
+#     ./gateway_server --flagfile=../gateway/gateway.conf
+#
+# ★ This is the only service configuration in the project with NO secret in it.
+# The gateway owns no database, no cache and no third-party account -- it holds
+# connections and forwards. The file is still copied to gateway.conf like the
+# others, because server/**/*.conf is git-ignored as a class and one exception is a
+# rule nobody remembers.
+
+# --- logging ---
+--run_mode=false
+--log_file=./gateway_server.log
+--log_level=0
+
+# --- client-facing ports ---
+# 0.0.0.0 on purpose: this is the one process here meant to be reachable from
+# outside. Every other service binds to a private address.
+--http_host=0.0.0.0
+--http_port=9000
+# A separate port rather than an upgrade on the HTTP one. The two have opposite
+# connection lifetimes -- one request each, versus one connection per logged-in
+# user for hours -- so they are load-balanced and scaled differently.
+--websocket_port=9001
+
+# --- what a client may send ---
+# The only place in the system where an untrusted peer can be bounded at all.
+--max_body_bytes=16777216
+--http_read_timeout_sec=30
+--http_write_timeout_sec=30
+
+# --- websocket ---
+# A socket that has not authenticated within this window is closed. Without it,
+# an unauthenticated connection costs nothing to open and is never reclaimed.
+--ws_handshake_deadline_sec=10
+# How often every live connection's session is re-resolved. Two jobs, one call:
+# it drops sockets whose session was revoked or expired, and it keeps an
+# idle-but-connected user's session alive -- a socket that merely sits there
+# never refreshes it, because the session slides its expiry only when USED.
+--ws_session_sweep_sec=300
+# Liveness, which is a different question from validity. A client that vanishes
+# without closing -- a phone out of coverage, an expired NAT binding -- leaves a
+# registry entry that looks live, because a socket nobody writes to reports no
+# error. A connection that does not answer is closed.
+--ws_ping_interval_sec=60
+
+# --- upstreams ---
+--user_service=/service/user_service
+--friend_service=/service/friend_service
+--message_service=/service/message_service
+--transmit_service=/service/transmit_service
+--file_service=/service/file_service
+--speech_service=/service/speech_service
+
+# Consecutive TRANSPORT failures before calls to a service are skipped. A
+# business error is not a transport failure and does not count.
+--breaker_threshold=5
+--breaker_cooldown_ms=10000
+
+# Two budgets, because two of the six services are slow for reasons that are not
+# faults: the file service moves megabytes, and the speech service waits on a
+# third-party API. One timeout for all six would either cut those off or let a
+# dead user service hold a worker for thirty seconds.
+--rpc_timeout_ms=3000
+--slow_rpc_timeout_ms=30000
+
+# --- registry ---
+# ★ There is deliberately no --access_host and no --instance_name here. The
+# gateway never registers itself: nothing in this system discovers a gateway.
+# Its address is the one address clients are configured with.
+--registry_host=http://127.0.0.1:2379
+--base_service=/service
